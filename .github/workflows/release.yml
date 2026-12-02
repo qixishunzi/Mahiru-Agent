@@ -1,0 +1,62 @@
+name: release
+
+# Pushing a tag vX.Y.Z publishes the agent binaries (linux amd64 / arm64),
+# SHA256SUMS and the management script. The Mahiru panel installer downloads
+# the agent from the latest release of this repository and hands it to
+# servers; `mahiru-node update` and the panel's "upgrade agent" install it.
+on:
+  push:
+    tags: ["v*"]
+
+env:
+  # the Xray fork (go.mod replace) has a module path that differs from its
+  # repository, so the public module proxy cannot serve it
+  GONOPROXY: github.com/qixishunzi
+  GONOSUMDB: github.com/qixishunzi
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: test
+        run: go test -count=1 ./...
+      - name: build
+        run: |
+          mkdir -p dist
+          LD="-s -w -X github.com/qixishunzi/Mahiru-Agent/version.Version=${GITHUB_REF_NAME} -X github.com/qixishunzi/Mahiru-Agent/version.Commit=$(git rev-parse --short HEAD) -X github.com/qixishunzi/Mahiru-Agent/version.BuildDate=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags "$LD" -o dist/mahiru-agent-linux-$arch ./cmd/mahiru-agent
+          done
+      # UPX-compressed; each binary must still start (arm64 under qemu)
+      - name: compress
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq upx-ucl >/dev/null || sudo apt-get install -y -qq upx >/dev/null
+          sudo apt-get install -y -qq qemu-user-static >/dev/null || sudo apt-get install -y -qq qemu-user >/dev/null
+          UPX=$(command -v upx || command -v upx-ucl)
+          QEMU=$(command -v qemu-aarch64-static || command -v qemu-aarch64)
+          $UPX --version | head -1
+          $UPX -q --best --lzma dist/mahiru-agent-linux-amd64 dist/mahiru-agent-linux-arm64
+          $UPX -q -t dist/mahiru-agent-linux-amd64 dist/mahiru-agent-linux-arm64
+          dist/mahiru-agent-linux-amd64 version
+          $QEMU dist/mahiru-agent-linux-arm64 version
+          ls -l dist
+      - name: checksums
+        run: |
+          cp scripts/mahiru-node.sh dist/
+          cd dist && sha256sum mahiru-* > SHA256SUMS
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pre=""
+          case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" $pre --title "Mahiru Agent $GITHUB_REF_NAME" --generate-notes \
+            dist/mahiru-agent-linux-amd64 dist/mahiru-agent-linux-arm64 dist/mahiru-node.sh dist/SHA256SUMS

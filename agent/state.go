@@ -1,0 +1,449 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/qixishunzi/Mahiru-Agent/agent/xrayrt"
+	"github.com/qixishunzi/Mahiru-Agent/agentproto"
+	"github.com/qixishunzi/Mahiru-Agent/forward/engine"
+)
+
+// System applies OS level networking (implemented per platform).
+type System interface {
+	ApplyPortHops(hops []agentproto.PortHop) error
+	ApplyNftForward(rules []agentproto.ForwardRule) error
+	ApplyWireGuard(ifs []agentproto.WGInterface) error
+	ApplyNginx(cfg *agentproto.NginxConfig, certDir string) error
+}
+
+// Applier applies desired-state bundles with validation, snapshots and rollback.
+type Applier struct {
+	DataDir string
+	Xray    *xrayrt.Runtime
+	Fwd     *engine.Engine
+	Sys     System
+	Guard   *Guard
+	// OnAccess is called whenever a bundle's access state becomes current.
+	OnAccess func(agentproto.Access)
+	// Geo fetches geo databases from the panel (nil: only local files).
+	Geo GeoFetch
+
+	mu      sync.Mutex
+	current *agentproto.Bundle
+	certSig string // certificate versions the running core was started with
+	coreID  string
+	geo     geoCache
+}
+
+// NewApplier creates an applier.
+func NewApplier(dataDir string, xr *xrayrt.Runtime, fwd *engine.Engine, sys System, guard *Guard) *Applier {
+	useGeoDir(dataDir)
+	return &Applier{DataDir: dataDir, Xray: xr, Fwd: fwd, Sys: sys, Guard: guard}
+}
+
+func (a *Applier) setAccess(acc agentproto.Access) {
+	if a.Guard != nil {
+		a.Guard.SetAccess(acc)
+	}
+	if a.OnAccess != nil {
+		a.OnAccess(acc)
+	}
+}
+
+func (a *Applier) stateDir() string { return filepath.Join(a.DataDir, "state") }
+func (a *Applier) certDir() string  { return filepath.Join(a.DataDir, "certs") }
+
+// Current returns the applied bundle.
+func (a *Applier) Current() *agentproto.Bundle {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.current
+}
+
+// Applied returns the applied revision and digest.
+func (a *Applier) Applied() (int64, string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.current == nil {
+		return 0, ""
+	}
+	return a.current.Revision, a.current.Digest
+}
+
+// Restore loads the last applied bundle from disk and starts it. Used at
+// startup so services run even when the panel is unreachable.
+func (a *Applier) Restore(ctx context.Context) error {
+	raw, err := os.ReadFile(filepath.Join(a.stateDir(), "current.json"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	var b agentproto.Bundle
+	if err := json.Unmarshal(raw, &b); err != nil {
+		return err
+	}
+	a.setAccess(b.Access)
+	if err := a.activate(ctx, &b, nil); err != nil {
+		return fmt.Errorf("restore revision %d: %w", b.Revision, err)
+	}
+	a.mu.Lock()
+	a.current = &b
+	a.mu.Unlock()
+	slog.Info("restored last applied configuration", "revision", b.Revision)
+	return nil
+}
+
+// Apply runs the full pipeline and returns the state report.
+func (a *Applier) Apply(ctx context.Context, b *agentproto.Bundle) agentproto.StateReport {
+	rep := agentproto.StateReport{Revision: b.Revision, Digest: b.Digest}
+	if d := b.ComputeDigest(); d != b.Digest {
+		rep.Status, rep.Stage, rep.Error = agentproto.StatusFailed, "verify_digest", "bundle digest mismatch"
+		return rep
+	}
+	a.mu.Lock()
+	prev := a.current
+	a.mu.Unlock()
+	if prev != nil && prev.Digest == b.Digest {
+		// same configuration under a new revision number
+		a.mu.Lock()
+		cp := *prev
+		cp.Revision = b.Revision
+		a.current = &cp
+		a.mu.Unlock()
+		a.persist(&cp)
+		a.setAccess(b.Access)
+		rep.Status = agentproto.StatusApplied
+		return rep
+	}
+	// 1. stage + static validation
+	stage := filepath.Join(a.stateDir(), "staging", strconv.FormatInt(b.Revision, 10))
+	os.RemoveAll(stage)
+	defer os.RemoveAll(stage)
+	if err := a.stageAndValidate(ctx, b, stage); err != nil {
+		rep.Status, rep.Stage, rep.Error = agentproto.StatusFailed, "validate", err.Error()
+		return rep
+	}
+	// 2. port availability
+	if err := a.checkPorts(b, prev); err != nil {
+		rep.Status, rep.Stage, rep.Error = agentproto.StatusFailed, "port_check", err.Error()
+		return rep
+	}
+	// 3. snapshot
+	if prev != nil {
+		a.snapshot(prev)
+	}
+	// 4. apply + 5. verify
+	a.setAccess(b.Access)
+	if err := a.activate(ctx, b, prev); err != nil {
+		slog.Error("apply failed; rolling back", "revision", b.Revision, "err", err)
+		rep.Status, rep.Stage, rep.Error = agentproto.StatusRolledBack, "apply", err.Error()
+		if prev != nil {
+			a.setAccess(prev.Access)
+			if rerr := a.activate(ctx, prev, b); rerr != nil {
+				rep.Status = agentproto.StatusFailed
+				rep.Error += "; rollback failed: " + rerr.Error()
+			}
+		} else {
+			a.Xray.Stop()
+			a.Fwd.Apply(nil)
+			rep.Status = agentproto.StatusFailed
+		}
+		return rep
+	}
+	a.mu.Lock()
+	a.current = b
+	a.mu.Unlock()
+	a.persist(b)
+	rep.Status = agentproto.StatusApplied
+	return rep
+}
+
+func (a *Applier) stageAndValidate(ctx context.Context, b *agentproto.Bundle, stage string) error {
+	if err := os.MkdirAll(filepath.Join(stage, "certs"), 0o700); err != nil {
+		return err
+	}
+	certStage := filepath.Join(stage, "certs")
+	if err := writeCerts(certStage, b.Certificates); err != nil {
+		return err
+	}
+	blocked := map[string]bool{}
+	if a.Guard != nil {
+		blocked = a.Guard.Blocked()
+	}
+	if len(b.Cores) > 1 {
+		return errors.New("only one Xray instance per server is supported")
+	}
+	for _, cc := range b.Cores {
+		if cc.Kind != "" && cc.Kind != "xray" {
+			return fmt.Errorf("core kind %q is not supported (Xray is built into the agent)", cc.Kind)
+		}
+		cfg, err := RenderCore(cc, certStage, a.DataDir, blocked)
+		if err != nil {
+			return fmt.Errorf("core %s: %w", cc.InstanceID, err)
+		}
+		if err := a.ensureGeo(ctx, cfg); err != nil {
+			return err
+		}
+		if err := xrayrt.Validate(cfg); err != nil {
+			return err
+		}
+	}
+	return engine.Validate(b.Forward)
+}
+
+func listenSet(b *agentproto.Bundle) map[string]bool {
+	out := map[string]bool{}
+	if b == nil {
+		return out
+	}
+	for _, cc := range b.Cores {
+		for _, p := range cc.Listen {
+			out[p.Network+"/"+strconv.Itoa(p.Port)] = true
+		}
+	}
+	for _, r := range b.Forward {
+		_, ps, err := net.SplitHostPort(r.Listen)
+		if err != nil {
+			continue
+		}
+		port, _ := strconv.Atoi(ps)
+		n := r.PortCount
+		if n <= 0 {
+			n = 1
+		}
+		for i := 0; i < n; i++ {
+			for _, proto := range []string{"tcp", "udp"} {
+				if r.Protocol == proto || r.Protocol == "both" || (r.Protocol == "" && proto == "tcp") {
+					out[proto+"/"+strconv.Itoa(port+i)] = true
+				}
+			}
+		}
+	}
+	return out
+}
+
+// checkPorts verifies that ports new in this revision are free.
+func (a *Applier) checkPorts(b, prev *agentproto.Bundle) error {
+	old := listenSet(prev)
+	var busy []string
+	for k := range listenSet(b) {
+		if old[k] {
+			continue // owned by us already
+		}
+		proto, ps, _ := cutSlash(k)
+		port, _ := strconv.Atoi(ps)
+		if proto == "tcp" {
+			ln, err := net.Listen("tcp", ":"+ps)
+			if err != nil {
+				busy = append(busy, k)
+				continue
+			}
+			ln.Close()
+		} else {
+			pc, err := net.ListenPacket("udp", ":"+ps)
+			if err != nil {
+				busy = append(busy, k)
+				continue
+			}
+			pc.Close()
+		}
+		_ = port
+	}
+	if len(busy) > 0 {
+		sort.Strings(busy)
+		return fmt.Errorf("ports already in use by other processes: %v", busy)
+	}
+	return nil
+}
+
+func cutSlash(s string) (string, string, bool) {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '/' {
+			return s[:i], s[i+1:], true
+		}
+	}
+	return s, "", false
+}
+
+// activate writes live files and (re)starts what changed, then verifies.
+func (a *Applier) activate(ctx context.Context, b, other *agentproto.Bundle) error {
+	if err := writeCerts(a.certDir(), b.Certificates); err != nil {
+		return err
+	}
+	blocked := map[string]bool{}
+	if a.Guard != nil {
+		blocked = a.Guard.Blocked()
+	}
+	var restarted []agentproto.CoreConfig
+	if len(b.Cores) == 0 {
+		a.Xray.Stop()
+		a.mu.Lock()
+		a.certSig, a.coreID = "", ""
+		a.mu.Unlock()
+	} else {
+		cc := b.Cores[0]
+		cfg, err := RenderCore(cc, a.certDir(), a.DataDir, blocked)
+		if err != nil {
+			return err
+		}
+		sig := certVersions(b.Certificates)
+		a.mu.Lock()
+		force := sig != a.certSig // renewed certificates keep their paths
+		a.mu.Unlock()
+		hot, err := a.Xray.Apply(cfg, force)
+		if err != nil {
+			return fmt.Errorf("start xray: %w", err)
+		}
+		a.mu.Lock()
+		a.certSig, a.coreID = sig, cc.InstanceID
+		a.mu.Unlock()
+		if !hot {
+			restarted = append(restarted, cc)
+		}
+	}
+	if err := a.Fwd.Apply(b.Forward); err != nil {
+		return fmt.Errorf("forward: %w", err)
+	}
+	if a.Sys != nil {
+		var nft []agentproto.ForwardRule
+		for _, r := range b.Forward {
+			if r.Engine == "nftables" {
+				nft = append(nft, r)
+			}
+		}
+		if err := a.Sys.ApplyNftForward(nft); err != nil {
+			return fmt.Errorf("nftables forward: %w", err)
+		}
+		if err := a.Sys.ApplyPortHops(b.PortHops); err != nil {
+			return fmt.Errorf("port hopping: %w", err)
+		}
+		if err := a.Sys.ApplyWireGuard(b.WireGuard); err != nil {
+			return fmt.Errorf("wireguard: %w", err)
+		}
+		if err := a.Sys.ApplyNginx(b.Nginx, a.certDir()); err != nil {
+			return fmt.Errorf("nginx: %w", err)
+		}
+	}
+	return a.verify(ctx, restarted)
+}
+
+func certVersions(cs []agentproto.Certificate) string {
+	s := ""
+	for _, c := range cs {
+		s += c.ID + ":" + strconv.Itoa(c.Version) + ","
+	}
+	return s
+}
+
+// verify checks that a (re)started core accepts on its ports.
+func (a *Applier) verify(ctx context.Context, cores []agentproto.CoreConfig) error {
+	for _, cc := range cores {
+		if st := a.Xray.Status(); !st.Running {
+			return fmt.Errorf("xray is not running: %s", st.Error)
+		}
+		for _, p := range cc.Listen {
+			if p.Network == "tcp" {
+				c, err := net.DialTimeout("tcp", "127.0.0.1:"+strconv.Itoa(p.Port), 2*time.Second)
+				if err != nil {
+					c, err = net.DialTimeout("tcp", "[::1]:"+strconv.Itoa(p.Port), 2*time.Second)
+				}
+				if err != nil {
+					return fmt.Errorf("xray is not listening on tcp/%d", p.Port)
+				}
+				c.Close()
+			} else if !UDPPortOpen(p.Port) {
+				return fmt.Errorf("xray is not listening on udp/%d", p.Port)
+			}
+		}
+	}
+	return nil
+}
+
+// RestartCore restarts the embedded core with the current configuration.
+func (a *Applier) RestartCore(ctx context.Context) error {
+	a.mu.Lock()
+	a.certSig = "-" // differs from any real signature: forces a restart
+	a.mu.Unlock()
+	cur := a.Current()
+	if cur == nil {
+		return errors.New("no configuration applied yet")
+	}
+	return a.activate(ctx, cur, nil)
+}
+
+// CoreInstanceID is the panel's id of the running core instance.
+func (a *Applier) CoreInstanceID() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.coreID
+}
+
+// Reblock re-renders cores after the guard's blocked set changed.
+func (a *Applier) Reblock(ctx context.Context) {
+	cur := a.Current()
+	if cur == nil {
+		return
+	}
+	if err := a.activate(ctx, cur, nil); err != nil {
+		slog.Error("re-applying access restrictions failed", "err", err)
+	}
+}
+
+func (a *Applier) persist(b *agentproto.Bundle) {
+	os.MkdirAll(a.stateDir(), 0o700)
+	raw, err := json.Marshal(b)
+	if err != nil {
+		return
+	}
+	if err := writeSync(filepath.Join(a.stateDir(), "current.json"), raw); err != nil {
+		slog.Error("persist state failed", "err", err)
+	}
+}
+
+func (a *Applier) snapshot(b *agentproto.Bundle) {
+	dir := filepath.Join(a.stateDir(), "snapshots")
+	os.MkdirAll(dir, 0o700)
+	raw, err := json.Marshal(b)
+	if err == nil {
+		writeSync(filepath.Join(dir, fmt.Sprintf("%010d.json", b.Revision)), raw)
+	}
+	ents, _ := os.ReadDir(dir)
+	var names []string
+	for _, e := range ents {
+		names = append(names, e.Name())
+	}
+	sort.Strings(names)
+	for len(names) > 5 {
+		os.Remove(filepath.Join(dir, names[0]))
+		names = names[1:]
+	}
+}
+
+func writeCerts(dir string, certs []agentproto.Certificate) error {
+	for _, c := range certs {
+		d := filepath.Join(dir, c.ID)
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(d, "fullchain.pem"), []byte(c.CertPEM), 0o644); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(d, "privkey.pem"), []byte(c.KeyPEM), 0o600); err != nil {
+			return err
+		}
+	}
+	return nil
+}

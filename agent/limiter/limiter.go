@@ -1,0 +1,760 @@
+// Package limiter enforces per-user and per-node limits on the embedded Xray
+// core: speed (token buckets shared by all of a user's / node's connections
+// on this server), concurrent connections, devices (distinct source IPs),
+// traffic budgets counted byte by byte (a connection ends the moment the
+// user's remaining traffic is used up) and an immediate kill switch for
+// identities the access guard has blocked.
+//
+// With the panel's cluster state (SetCluster) a user's speed and device /
+// connection limits are totals across servers: devices and connections on
+// the other servers count here, and the speed buckets get this server's
+// share of the user's total.
+//
+// It plugs into the admission hook of the Mahiru Xray fork
+// (app/dispatcher.SetAdmitter); every proxied connection passes Admit, and
+// every byte passes the returned Shaper.
+package limiter
+
+import (
+	"context"
+	"errors"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/qixishunzi/Mahiru-Agent/agentproto"
+
+	"github.com/xtls/xray-core/app/dispatcher"
+	"github.com/xtls/xray-core/common/session"
+	"golang.org/x/time/rate"
+)
+
+// UserLimit and NodeLimit are the limits pushed by the panel (bits per
+// second; zero means unlimited).
+type (
+	UserLimit = agentproto.UserLimit
+	NodeLimit = agentproto.NodeLimit
+)
+
+// Errors returned to Xray (they end the connection).
+var (
+	ErrBlocked        = errors.New("access revoked")
+	ErrTooManyConns   = errors.New("connection limit reached")
+	ErrTooManyDevices = errors.New("device limit reached")
+)
+
+// DeviceGrace keeps a device slot reserved after its last connection closes,
+// so a client reconnecting from the same IP is not raced by another device.
+const DeviceGrace = 60 * time.Second
+
+type bucket struct{ lim atomic.Pointer[rate.Limiter] }
+
+// set configures the bucket for bitsPerSec (0 removes the limit).
+func (b *bucket) set(bitsPerSec int64) {
+	if bitsPerSec <= 0 {
+		b.lim.Store(nil)
+		return
+	}
+	bps := float64(bitsPerSec) / 8
+	burst := int(bps / 5)
+	if burst < 32<<10 {
+		burst = 32 << 10
+	}
+	if l := b.lim.Load(); l != nil {
+		l.SetLimit(rate.Limit(bps))
+		l.SetBurst(burst)
+		return
+	}
+	b.lim.Store(rate.NewLimiter(rate.Limit(bps), burst))
+}
+
+func (b *bucket) wait(ctx context.Context, n int) error {
+	l := b.lim.Load()
+	for l != nil && n > 0 {
+		k := min(n, l.Burst())
+		if err := l.WaitN(ctx, k); err != nil {
+			return err
+		}
+		n -= k
+	}
+	return nil
+}
+
+type device struct {
+	conns    int
+	lastSeen time.Time
+}
+
+type userState struct {
+	up, down   bucket
+	conns      int
+	nodeConns  map[string]int // node id -> live connections
+	devices    map[string]*device
+	upN, downN atomic.Int64 // bytes since the last Usage
+	// bytes since the last OnlineUsers (the panel's live speed per user)
+	liveUp, liveDown atomic.Int64
+	// bytes since the last AutoTick (自动限速)
+	tickUp, tickDown atomic.Int64
+}
+
+// clusterEntry is one user's state on the other servers (SetCluster).
+type clusterEntry struct {
+	agentproto.ClusterUser
+	remote  map[string]bool // RemoteIPs
+	expires time.Time
+}
+
+type nodeState struct{ up, down bucket }
+
+// budget is the traffic an identity may still use on this server (bytes),
+// counted live by its connections.
+type budget struct {
+	left       atomic.Int64
+	unreported atomic.Int64 // counted since the last traffic report
+	gone       bool         // no longer listed by the panel (SetBudgets only)
+}
+
+// Limiter holds the limits and the live connection state.
+type Limiter struct {
+	mu       sync.Mutex
+	users    map[string]UserLimit
+	nodes    map[string]NodeLimit
+	ustate   map[string]*userState
+	nstate   map[string]*nodeState
+	blocked  atomic.Pointer[map[string]bool]
+	budgets  atomic.Pointer[map[string]*budget]
+	budMu    sync.Mutex // serialises SetBudgets
+	rec      atomic.Pointer[Recorder]
+	now      func() time.Time
+	live     sync.Map // *conn -> struct{}: open connections while monitoring is on
+	liveSeq  atomic.Uint64
+	ips      map[string]*ipCounter             // "<identity>|<client ip>": bytes since the last report
+	cluster  map[string]*clusterEntry          // user id -> the other servers (under mu)
+	usageAt  time.Time                         // the previous Usage
+	onlineAt time.Time                         // the previous OnlineUsers
+	auto     map[string][]agentproto.AutoLimit // user id -> 自动限速 rules
+	autoSt   map[string]*autoUser              // user id -> rule state and active slowdown
+	autoAt   time.Time                         // the previous AutoTick
+}
+
+// ipCounter counts the bytes of one identity from one client IP.
+type ipCounter struct {
+	up, down atomic.Int64
+	refs     int // open connections (under Limiter.mu)
+}
+
+// IPTraffic is the traffic of one identity from one client IP.
+type IPTraffic struct {
+	Identity, IP string
+	Up, Down     int64
+}
+
+// TakeIPs returns the bytes per identity and client IP since the last call
+// and resets them.
+func (l *Limiter) TakeIPs() []IPTraffic {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []IPTraffic
+	for k, c := range l.ips {
+		up, down := c.up.Swap(0), c.down.Swap(0)
+		if up > 0 || down > 0 {
+			id, ip, _ := strings.Cut(k, "|")
+			out = append(out, IPTraffic{Identity: id, IP: ip, Up: up, Down: down})
+		}
+		if c.refs <= 0 {
+			delete(l.ips, k)
+		}
+	}
+	return out
+}
+
+// Live is one open, monitored connection.
+type Live struct {
+	ID       uint64
+	Ctx      context.Context
+	Identity string
+	IP       string
+	Start    time.Time
+	Up, Down int64
+}
+
+// Live calls fn for each open connection admitted while traffic monitoring
+// was on (bytes so far).
+func (l *Limiter) Live(fn func(Live)) {
+	l.live.Range(func(k, _ any) bool {
+		c := k.(*conn)
+		fn(Live{ID: c.id, Ctx: c.ctx, Identity: c.identity, IP: c.ip, Start: c.start, Up: c.up.Load(), Down: c.down.Load()})
+		return true
+	})
+}
+
+// Recorder receives every finished user connection while traffic monitoring
+// is on (trafficmon.Recorder).
+type Recorder interface {
+	Record(ctx context.Context, identity string, up, down int64)
+}
+
+// SetRecorder turns traffic monitoring on (r != nil) or off. Connections
+// admitted while it is on are counted and reported when they close.
+func (l *Limiter) SetRecorder(r Recorder) {
+	if r == nil {
+		l.rec.Store(nil)
+		return
+	}
+	l.rec.Store(&r)
+}
+
+// New returns a limiter without limits.
+func New() *Limiter {
+	l := &Limiter{users: map[string]UserLimit{}, nodes: map[string]NodeLimit{}, ustate: map[string]*userState{}, ips: map[string]*ipCounter{},
+		nstate: map[string]*nodeState{}, cluster: map[string]*clusterEntry{}, now: time.Now}
+	empty := map[string]bool{}
+	l.blocked.Store(&empty)
+	return l
+}
+
+// SetLimits replaces all limits; live connections pick them up immediately.
+func (l *Limiter) SetLimits(users map[string]UserLimit, nodes map[string]NodeLimit) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if users == nil {
+		users = map[string]UserLimit{}
+	}
+	if nodes == nil {
+		nodes = map[string]NodeLimit{}
+	}
+	l.users, l.nodes = users, nodes
+	for id := range l.ustate {
+		l.setUserRate(id)
+	}
+	for id, st := range l.nstate {
+		n := nodes[id]
+		st.up.set(n.UpBps)
+		st.down.set(n.DownBps)
+	}
+}
+
+// SetBlocked replaces the set of blocked identities. Their live connections
+// fail on their next read / write; new ones are rejected.
+func (l *Limiter) SetBlocked(identities map[string]bool) {
+	cp := make(map[string]bool, len(identities))
+	for k, v := range identities {
+		if v {
+			cp[k] = true
+		}
+	}
+	l.blocked.Store(&cp)
+}
+
+func (l *Limiter) isBlocked(identity string) bool { return (*l.blocked.Load())[identity] }
+
+// SetBudgets installs the traffic each identity may still use (bytes; a
+// negative value or a missing identity is unlimited), as computed by the
+// panel from the traffic it has been told about. What connections counted
+// after the last report is not in the panel's figure yet and is taken off.
+func (l *Limiter) SetBudgets(bytes map[string]int64) {
+	l.budMu.Lock()
+	defer l.budMu.Unlock()
+	old := l.budgets.Load()
+	next := make(map[string]*budget, len(bytes))
+	for id, v := range bytes {
+		if v < 0 {
+			continue
+		}
+		b := &budget{}
+		if old != nil {
+			if ob := (*old)[id]; ob != nil {
+				b = ob // live connections keep counting on it
+			}
+		}
+		b.left.Store(v - b.unreported.Load())
+		b.gone = false
+		next[id] = b
+	}
+	// an identity that had a budget and is no longer listed (traffic used
+	// up, plan ended) stays at zero until the core configuration drops it;
+	// it is forgotten at the update after that
+	if old != nil {
+		for id, b := range *old {
+			if _, ok := next[id]; ok || b.gone {
+				continue
+			}
+			b.left.Store(0)
+			b.gone = true
+			next[id] = b
+		}
+	}
+	l.budgets.Store(&next)
+}
+
+// Reported tells the budgets that the traffic counted so far has been
+// reported to the panel (its next budgets include it).
+func (l *Limiter) Reported() {
+	if m := l.budgets.Load(); m != nil {
+		for _, b := range *m {
+			b.unreported.Store(0)
+		}
+	}
+}
+
+func (l *Limiter) budgetOf(identity string) *budget {
+	if m := l.budgets.Load(); m != nil {
+		return (*m)[identity]
+	}
+	return nil
+}
+
+// spend takes n bytes from a budget; false once it is used up.
+func (b *budget) spend(n int32) bool {
+	if b == nil {
+		return true
+	}
+	b.unreported.Add(int64(n))
+	return b.left.Add(-int64(n)) >= 0
+}
+
+// ParseIdentity splits a user identity "u.<user>.<node>".
+func ParseIdentity(identity string) (user, node string, ok bool) {
+	rest, ok := strings.CutPrefix(identity, "u.")
+	if !ok {
+		return "", "", false
+	}
+	user, node, ok = strings.Cut(rest, ".")
+	return user, node, ok && user != "" && node != ""
+}
+
+// Admit implements the fork's dispatcher.Admitter.
+func (l *Limiter) Admit(ctx context.Context, in *session.Inbound) (dispatcher.Shaper, error) {
+	if in == nil || in.User == nil || in.User.Email == "" {
+		return nil, nil
+	}
+	identity := in.User.Email
+	if l.isBlocked(identity) {
+		return nil, ErrBlocked
+	}
+	bud := l.budgetOf(identity)
+	if bud != nil && bud.left.Load() <= 0 {
+		return nil, ErrBlocked // traffic used up
+	}
+	uid, nid, ok := ParseIdentity(identity)
+	if !ok {
+		// internal link / probe identities: only the kill switch applies
+		return &conn{l: l, ctx: ctx, identity: identity}, nil
+	}
+	ip := ""
+	if in.Source.IsValid() {
+		ip = in.Source.Address.String()
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	// a per-node override ("<user>/<node>") has its own quota on that node
+	key := uid
+	if _, ok := l.users[uid+"/"+nid]; ok {
+		key = uid + "/" + nid
+	}
+	lim := l.users[key]
+	st := l.ustate[key]
+	if st == nil {
+		st = &userState{devices: map[string]*device{}}
+		l.ustate[key] = st
+		l.setUserRate(key)
+	}
+	now := l.now()
+	// the other servers count too (a per-node override is that node's own)
+	var ce *clusterEntry
+	if key == uid {
+		ce = l.clusterOf(uid, now)
+	}
+	remoteConns := 0
+	if ce != nil {
+		remoteConns = ce.RemoteConns
+	}
+	if lim.MaxConns > 0 && st.conns+remoteConns >= lim.MaxConns {
+		return nil, ErrTooManyConns
+	}
+	if lim.MaxIPs > 0 && ip != "" {
+		if _, known := st.devices[ip]; !known && !(ce != nil && ce.remote[ip]) {
+			active := 0
+			for addr, d := range st.devices {
+				if d.conns == 0 && now.Sub(d.lastSeen) > DeviceGrace {
+					delete(st.devices, addr)
+					continue
+				}
+				active++
+			}
+			if ce != nil {
+				for addr := range ce.remote {
+					if _, here := st.devices[addr]; !here {
+						active++
+					}
+				}
+			}
+			if active >= lim.MaxIPs {
+				return nil, ErrTooManyDevices
+			}
+		}
+	}
+	ns := l.nstate[nid]
+	if ns == nil {
+		ns = &nodeState{}
+		nl := l.nodes[nid]
+		ns.up.set(nl.UpBps)
+		ns.down.set(nl.DownBps)
+		l.nstate[nid] = ns
+	}
+	st.conns++
+	if st.nodeConns == nil {
+		st.nodeConns = map[string]int{}
+	}
+	st.nodeConns[nid]++
+	if ip != "" {
+		d := st.devices[ip]
+		if d == nil {
+			d = &device{}
+			st.devices[ip] = d
+		}
+		d.conns++
+		d.lastSeen = now
+	}
+	var rec Recorder
+	if r := l.rec.Load(); r != nil {
+		rec = *r
+	}
+	// spliced traffic would bypass the buckets, the budget and the byte counts
+	// (per client IP, always kept)
+	in.CanSpliceCopy = 3
+	var ipc *ipCounter
+	if ip != "" {
+		k := identity + "|" + ip
+		if ipc = l.ips[k]; ipc == nil {
+			ipc = &ipCounter{}
+			l.ips[k] = ipc
+		}
+		ipc.refs++
+	}
+	c := &conn{l: l, ctx: ctx, identity: identity, nid: nid, user: st, node: ns, ip: ip, ipc: ipc, rec: rec, budget: bud}
+	if rec != nil {
+		c.id, c.start = l.liveSeq.Add(1), now
+		l.live.Store(c, struct{}{})
+	}
+	return c, nil
+}
+
+// conn is the Shaper of one connection.
+type conn struct {
+	l        *Limiter
+	ctx      context.Context
+	identity string
+	nid      string
+	user     *userState
+	node     *nodeState
+	ip       string
+	ipc      *ipCounter // bytes per client IP
+	rec      Recorder   // traffic monitoring, nil when off
+	budget   *budget    // nil: no traffic limit
+	up, down atomic.Int64
+	id       uint64    // live connection id (monitoring on)
+	start    time.Time // admitted at (monitoring on)
+}
+
+func (c *conn) Uplink(n int32) error {
+	if c.l.isBlocked(c.identity) || !c.budget.spend(n) {
+		return ErrBlocked
+	}
+	if c.user == nil {
+		return nil
+	}
+	c.user.upN.Add(int64(n))
+	c.user.liveUp.Add(int64(n))
+	c.user.tickUp.Add(int64(n))
+	if err := c.user.up.wait(c.ctx, int(n)); err != nil {
+		return err
+	}
+	if err := c.node.up.wait(c.ctx, int(n)); err != nil {
+		return err
+	}
+	if c.ipc != nil {
+		c.ipc.up.Add(int64(n))
+	}
+	if c.rec != nil {
+		c.up.Add(int64(n))
+	}
+	return nil
+}
+
+func (c *conn) Downlink(n int32) error {
+	if c.l.isBlocked(c.identity) || !c.budget.spend(n) {
+		return ErrBlocked
+	}
+	if c.user == nil {
+		return nil
+	}
+	c.user.downN.Add(int64(n))
+	c.user.liveDown.Add(int64(n))
+	c.user.tickDown.Add(int64(n))
+	if err := c.user.down.wait(c.ctx, int(n)); err != nil {
+		return err
+	}
+	if err := c.node.down.wait(c.ctx, int(n)); err != nil {
+		return err
+	}
+	if c.ipc != nil {
+		c.ipc.down.Add(int64(n))
+	}
+	if c.rec != nil {
+		c.down.Add(int64(n))
+	}
+	return nil
+}
+
+func (c *conn) Close() {
+	if c.user == nil {
+		return
+	}
+	if c.rec != nil {
+		c.l.live.Delete(c)
+		c.rec.Record(c.ctx, c.identity, c.up.Load(), c.down.Load())
+	}
+	c.l.mu.Lock()
+	defer c.l.mu.Unlock()
+	c.user.conns--
+	if c.user.nodeConns[c.nid]--; c.user.nodeConns[c.nid] <= 0 {
+		delete(c.user.nodeConns, c.nid)
+	}
+	if c.ipc != nil {
+		c.ipc.refs--
+	}
+	if d := c.user.devices[c.ip]; d != nil {
+		d.conns--
+		d.lastSeen = c.l.now()
+	}
+}
+
+// userOf is the user id of a state key ("<user>" or "<user>/<node>").
+func userOf(key string) string {
+	if i := strings.IndexByte(key, '/'); i > 0 {
+		return key[:i]
+	}
+	return key
+}
+
+// Online returns the number of devices (source IPs) with live connections
+// per user id.
+func (l *Limiter) Online() map[string]int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := map[string]int{}
+	for key, st := range l.ustate {
+		n := 0
+		for _, d := range st.devices {
+			if d.conns > 0 {
+				n++
+			}
+		}
+		if n > 0 {
+			out[userOf(key)] += n
+		}
+	}
+	return out
+}
+
+// OnlineUsers returns, per user id with live connections or traffic since
+// the previous call: the source IPs with live connections, the number of
+// connections and the speed since the previous call (bytes per second).
+func (l *Limiter) OnlineUsers() map[string]agentproto.OnlineUser {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	var ms int64
+	if !l.onlineAt.IsZero() {
+		ms = now.Sub(l.onlineAt).Milliseconds()
+	}
+	l.onlineAt = now
+	type acc struct {
+		ips      map[string]bool
+		nodes    map[string]int
+		conns    int
+		up, down int64
+	}
+	byUser := map[string]*acc{}
+	for key, st := range l.ustate {
+		up, down := st.liveUp.Swap(0), st.liveDown.Swap(0)
+		var ips []string
+		for addr, d := range st.devices {
+			if d.conns > 0 {
+				ips = append(ips, addr)
+			}
+		}
+		if st.conns == 0 && len(ips) == 0 && up == 0 && down == 0 {
+			continue
+		}
+		a := byUser[userOf(key)]
+		if a == nil {
+			a = &acc{ips: map[string]bool{}, nodes: map[string]int{}}
+			byUser[userOf(key)] = a
+		}
+		for _, ip := range ips {
+			a.ips[ip] = true
+		}
+		a.conns += st.conns
+		for nid, n := range st.nodeConns {
+			a.nodes[nid] += n
+		}
+		a.up += up
+		a.down += down
+	}
+	out := make(map[string]agentproto.OnlineUser, len(byUser))
+	for uid, a := range byUser {
+		u := agentproto.OnlineUser{Conns: a.conns}
+		if len(a.nodes) > 0 {
+			u.Nodes = a.nodes
+		}
+		if t := l.autoUntil(uid); !t.IsZero() {
+			u.AutoUntil = t.Unix()
+		}
+		for ip := range a.ips {
+			u.IPs = append(u.IPs, ip)
+		}
+		sort.Strings(u.IPs)
+		if ms > 0 {
+			u.UpBps, u.DownBps = a.up*1000/ms, a.down*1000/ms
+		}
+		out[uid] = u
+	}
+	return out
+}
+
+// Conns returns live connection counts per user id.
+func (l *Limiter) Conns() map[string]int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := map[string]int{}
+	for key, st := range l.ustate {
+		if st.conns > 0 {
+			out[userOf(key)] += st.conns
+		}
+	}
+	return out
+}
+
+// setUserRate sets a user's buckets: the limit, or this server's share of it
+// while the cluster state is fresh (under mu).
+func (l *Limiter) setUserRate(key string) {
+	st := l.ustate[key]
+	if st == nil {
+		return
+	}
+	lim := l.users[key]
+	up, down := lim.UpBps, lim.DownBps
+	if ce := l.clusterOf(key, l.now()); ce != nil { // only plain user ids have one
+		up, down = share(up, ce.UpBps), share(down, ce.DownBps)
+	}
+	if au := l.autoSt[userOf(key)]; au != nil && l.now().Before(au.until) {
+		up, down = capAt(up, au.bps), capAt(down, au.bps)
+	}
+	st.up.set(up)
+	st.down.set(down)
+}
+
+// capAt is a limit lowered to c (0 = unlimited; never raised).
+func capAt(limit, c int64) int64 {
+	if c <= 0 || (limit > 0 && limit <= c) {
+		return limit
+	}
+	return c
+}
+
+// share is this server's part of a limit (0 = unlimited / no share).
+func share(limit, part int64) int64 {
+	if limit <= 0 || part <= 0 || part >= limit {
+		return limit
+	}
+	return part
+}
+
+// clusterOf is the fresh cluster state of a user, nil without one (under mu).
+func (l *Limiter) clusterOf(uid string, now time.Time) *clusterEntry {
+	ce := l.cluster[uid]
+	if ce == nil || now.After(ce.expires) {
+		return nil
+	}
+	return ce
+}
+
+// SetCluster installs the panel's view of the other servers. Users not in
+// it lose theirs; every entry ends after TTLSec unless refreshed.
+func (l *Limiter) SetCluster(c agentproto.ClusterLimits) {
+	ttl := time.Duration(c.TTLSec) * time.Second
+	if ttl <= 0 {
+		ttl = 15 * time.Second
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	exp := l.now().Add(ttl)
+	old := l.cluster
+	l.cluster = make(map[string]*clusterEntry, len(c.Users))
+	for uid, u := range c.Users {
+		ce := &clusterEntry{ClusterUser: u, remote: make(map[string]bool, len(u.RemoteIPs)), expires: exp}
+		for _, ip := range u.RemoteIPs {
+			ce.remote[ip] = true
+		}
+		l.cluster[uid] = ce
+	}
+	for uid := range old {
+		if _, ok := l.cluster[uid]; !ok {
+			l.setUserRate(uid)
+		}
+	}
+	for uid := range l.cluster {
+		l.setUserRate(uid)
+	}
+}
+
+// ExpireCluster drops cluster state the panel stopped refreshing: those
+// users are back to their per-server limits.
+func (l *Limiter) ExpireCluster() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	for uid, ce := range l.cluster {
+		if now.After(ce.expires) {
+			delete(l.cluster, uid)
+			l.setUserRate(uid)
+		}
+	}
+}
+
+// Usage returns, for each user with a limit who is online here (or was,
+// within DeviceGrace / since the previous call), the devices, connections
+// and bytes since the previous call, and resets the byte counts.
+func (l *Limiter) Usage() agentproto.UserUsage {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	out := agentproto.UserUsage{Users: map[string]agentproto.UserUse{}}
+	if !l.usageAt.IsZero() {
+		out.IntervalMs = now.Sub(l.usageAt).Milliseconds()
+	}
+	l.usageAt = now
+	for key, st := range l.ustate {
+		lim, ok := l.users[key]
+		if !ok || strings.IndexByte(key, '/') >= 0 || (lim.UpBps <= 0 && lim.DownBps <= 0 && lim.MaxConns <= 0 && lim.MaxIPs <= 0) {
+			st.upN.Store(0)
+			st.downN.Store(0)
+			continue
+		}
+		u := agentproto.UserUse{Limit: lim, Conns: st.conns, Up: st.upN.Swap(0), Down: st.downN.Swap(0)}
+		for addr, d := range st.devices {
+			if d.conns > 0 || now.Sub(d.lastSeen) <= DeviceGrace {
+				u.IPs = append(u.IPs, addr)
+			}
+		}
+		if u.Conns == 0 && len(u.IPs) == 0 && u.Up == 0 && u.Down == 0 {
+			continue
+		}
+		out.Users[key] = u
+	}
+	return out
+}
