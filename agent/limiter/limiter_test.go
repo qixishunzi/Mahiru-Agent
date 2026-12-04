@@ -310,3 +310,55 @@ func TestTrafficPerIP(t *testing.T) {
 		t.Fatalf("closed connections kept: %d", len(l.ips))
 	}
 }
+
+func TestLoweredLimitsCutLiveConnections(t *testing.T) {
+	l := New()
+	clock := time.Unix(1_800_000_000, 0)
+	l.now = func() time.Time { return clock }
+	ctx := context.Background()
+	type sh interface {
+		Downlink(int32) error
+		Close()
+	}
+	var cs []sh
+	for i, ip := range []string{"198.51.100.1", "198.51.100.1", "198.51.100.2", "198.51.100.3"} {
+		s, err := l.Admit(ctx, inbound("u.usr1.n1", ip))
+		if err != nil {
+			t.Fatal(i, err)
+		}
+		cs = append(cs, s)
+		clock = clock.Add(time.Second)
+	}
+	// two devices allowed: the newest device (198.51.100.3) is cut
+	l.SetLimits(map[string]UserLimit{"usr1": {MaxIPs: 2}}, nil)
+	if err := cs[3].Downlink(10); !errors.Is(err, ErrTooManyDevices) {
+		t.Fatalf("newest device must be cut, got %v", err)
+	}
+	for i := 0; i < 3; i++ {
+		if err := cs[i].Downlink(10); err != nil {
+			t.Fatalf("conn %d must keep running: %v", i, err)
+		}
+	}
+	if got := l.Online()["usr1"]; got != 2 {
+		t.Fatalf("online devices = %d", got)
+	}
+	// two connections allowed: the newest of the remaining three is cut
+	l.SetLimits(map[string]UserLimit{"usr1": {MaxIPs: 2, MaxConns: 2}}, nil)
+	if err := cs[2].Downlink(10); !errors.Is(err, ErrTooManyConns) {
+		t.Fatalf("newest connection must be cut, got %v", err)
+	}
+	if err := cs[0].Downlink(10); err != nil {
+		t.Fatal(err)
+	}
+	// the cut connections no longer count: closing them changes nothing,
+	// and one more connection is refused while two are open
+	cs[2].Close()
+	cs[3].Close()
+	if _, err := l.Admit(ctx, inbound("u.usr1.n1", "198.51.100.1")); !errors.Is(err, ErrTooManyConns) {
+		t.Fatalf("limit must still hold, got %v", err)
+	}
+	cs[1].Close()
+	if _, err := l.Admit(ctx, inbound("u.usr1.n1", "198.51.100.1")); err != nil {
+		t.Fatalf("a slot must be free after a close: %v", err)
+	}
+}

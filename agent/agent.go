@@ -100,6 +100,8 @@ func New(cfg *Config, logs *lineBuffer) (*Agent, error) {
 // Run blocks until ctx is cancelled.
 func (a *Agent) Run(ctx context.Context) error {
 	a.refreshCapabilities()
+	// before the restored configuration starts: DNS auto mode needs it
+	a.applier.SetDNSEnv(ctx, DetectDNS(3*time.Second))
 	if err := a.applier.Restore(ctx); err != nil {
 		slog.Error("restoring last configuration failed", "err", err)
 	}
@@ -142,6 +144,9 @@ func (a *Agent) Run(ctx context.Context) error {
 		{func() time.Duration { return UsageEvery }, a.shipUsage},
 		{func() time.Duration { return 2 * time.Second }, a.shipLogs},
 		{func() time.Duration { return LiveEvery }, a.shipLive},
+		{func() time.Duration { return DNSCheckEvery }, func(ctx context.Context) {
+			a.applier.SetDNSEnv(ctx, DetectDNS(3*time.Second))
+		}},
 	} {
 		loops.Add(1)
 		go func() {
@@ -225,7 +230,7 @@ func have2(bin string) bool { _, err := exec.LookPath(bin); return err == nil }
 
 func (a *Agent) refreshCapabilities() {
 	c := agentproto.ServerCapabilities{Cores: map[string]agentproto.CoreCapability{
-		"xray": {Installed: true, Version: xrayrt.Version(), Embedded: true}}}
+		"xray": {Installed: true, Version: xrayrt.Version(), Embedded: true}}, XrayManage: true}
 	// what the kernel allows, not only the installed tools: a container
 	// (LXC, OpenVZ…) often has nft or wg without the rights or modules
 	c.Nftables = have2("nft") && exec.Command("nft", "list", "tables").Run() == nil
@@ -357,7 +362,7 @@ func (a *Agent) coreStatus() []agentproto.CoreStatus {
 	id := a.applier.CoreInstanceID()
 	st := a.xr.Status()
 	return []agentproto.CoreStatus{{InstanceID: id, Kind: "xray", Version: xrayrt.Version(), Running: st.Running,
-		Since: st.Since, Error: st.Error, Restarts: st.Restarts}}
+		Since: st.Since, Error: st.Error, Restarts: st.Restarts, Stopped: a.applier.CoreStopped()}}
 }
 
 // LiveHeartbeatEvery is how often heartbeats (and spool flushes) go out while the
@@ -371,6 +376,9 @@ func (a *Agent) heartbeat(ctx context.Context) {
 	m, ifs := a.sampler.Sample()
 	hb := agentproto.Heartbeat{Metrics: m, Cores: a.coreStatus(), Forward: a.fwd.Status(), Interfaces: ifs,
 		OnlineIPs: a.lim.Online(), Online: a.lim.OnlineUsers(), Offline: a.guard.OfflineMode(time.Now())}
+	if env := a.applier.DNSEnv(); env.Status != "" {
+		hb.DNS = &env
+	}
 	if a.live() {
 		a.pendMu.Lock()
 		defer a.pendMu.Unlock()

@@ -44,12 +44,82 @@ type Applier struct {
 	certSig string // certificate versions the running core was started with
 	coreID  string
 	geo     geoCache
+	stopped bool              // Xray stopped from the panel (persisted in state/core-stopped)
+	dnsEnv  agentproto.DNSEnv // last check of the server's resolver
+}
+
+func (a *Applier) stoppedFile() string { return filepath.Join(a.stateDir(), "core-stopped") }
+
+// CoreStopped reports whether Xray was stopped from the panel.
+func (a *Applier) CoreStopped() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.stopped
+}
+
+// StopCore stops Xray and keeps it stopped (new configurations are still
+// taken, but not run) until StartCore.
+func (a *Applier) StopCore() error {
+	a.mu.Lock()
+	a.stopped = true
+	a.mu.Unlock()
+	if err := os.MkdirAll(a.stateDir(), 0o700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(a.stoppedFile(), []byte("1\n"), 0o600); err != nil {
+		return err
+	}
+	a.Xray.Stop()
+	return nil
+}
+
+// StartCore clears a stop and (re)starts Xray with the current configuration.
+func (a *Applier) StartCore(ctx context.Context) error {
+	a.mu.Lock()
+	a.stopped = false
+	a.mu.Unlock()
+	if err := os.Remove(a.stoppedFile()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return a.RestartCore(ctx)
+}
+
+// DNSStatus is the last checked state of the server's resolver ("" before the first check).
+func (a *Applier) DNSStatus() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.dnsEnv.Status
+}
+
+// DNSEnv is the last check of the server's resolver.
+func (a *Applier) DNSEnv() agentproto.DNSEnv {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.dnsEnv
+}
+
+// SetDNSEnv records a check and, when the state changed and the running
+// configuration is in DNS auto mode, renders and applies it again.
+func (a *Applier) SetDNSEnv(ctx context.Context, env agentproto.DNSEnv) {
+	a.mu.Lock()
+	changed := env.Status != a.dnsEnv.Status
+	a.dnsEnv = env
+	cur := a.current
+	a.mu.Unlock()
+	if !changed || cur == nil || len(cur.Cores) == 0 || !cur.Cores[0].DNSAuto {
+		return
+	}
+	slog.Info("server DNS changed; applying the configuration again", "dns", env.Status)
+	a.Reblock(ctx)
 }
 
 // NewApplier creates an applier.
 func NewApplier(dataDir string, xr *xrayrt.Runtime, fwd *engine.Engine, sys System, guard *Guard) *Applier {
 	useGeoDir(dataDir)
-	return &Applier{DataDir: dataDir, Xray: xr, Fwd: fwd, Sys: sys, Guard: guard}
+	a := &Applier{DataDir: dataDir, Xray: xr, Fwd: fwd, Sys: sys, Guard: guard}
+	_, err := os.Stat(a.stoppedFile())
+	a.stopped = err == nil
+	return a
 }
 
 func (a *Applier) setAccess(acc agentproto.Access) {
@@ -190,7 +260,7 @@ func (a *Applier) stageAndValidate(ctx context.Context, b *agentproto.Bundle, st
 		if cc.Kind != "" && cc.Kind != "xray" {
 			return fmt.Errorf("core kind %q is not supported (Xray is built into the agent)", cc.Kind)
 		}
-		cfg, err := RenderCore(cc, certStage, a.DataDir, blocked)
+		cfg, err := RenderCore(cc, certStage, a.DataDir, blocked, a.DNSStatus())
 		if err != nil {
 			return fmt.Errorf("core %s: %w", cc.InstanceID, err)
 		}
@@ -288,14 +358,22 @@ func (a *Applier) activate(ctx context.Context, b, other *agentproto.Bundle) err
 		blocked = a.Guard.Blocked()
 	}
 	var restarted []agentproto.CoreConfig
-	if len(b.Cores) == 0 {
+	a.mu.Lock()
+	stopped := a.stopped
+	a.mu.Unlock()
+	if len(b.Cores) == 0 || stopped {
 		a.Xray.Stop()
 		a.mu.Lock()
-		a.certSig, a.coreID = "", ""
+		a.certSig = ""
+		if len(b.Cores) == 0 {
+			a.coreID = ""
+		} else {
+			a.coreID = b.Cores[0].InstanceID // stopped: still this configuration's instance
+		}
 		a.mu.Unlock()
 	} else {
 		cc := b.Cores[0]
-		cfg, err := RenderCore(cc, a.certDir(), a.DataDir, blocked)
+		cfg, err := RenderCore(cc, a.certDir(), a.DataDir, blocked, a.DNSStatus())
 		if err != nil {
 			return err
 		}

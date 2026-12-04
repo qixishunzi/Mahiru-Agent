@@ -13,7 +13,8 @@ import (
 // blocked identities are removed from inbound user lists and from
 // user-matching routing rules (a rule whose user list becomes empty is
 // dropped so it can never turn into a match-all rule).
-func RenderCore(cc agentproto.CoreConfig, certDir, dataDir string, blocked map[string]bool) ([]byte, error) {
+// dnsStatus is the server's resolver (DNSEnv.Status), used in DNS auto mode.
+func RenderCore(cc agentproto.CoreConfig, certDir, dataDir string, blocked map[string]bool, dnsStatus string) ([]byte, error) {
 	raw := string(cc.Config)
 	raw = strings.ReplaceAll(raw, agentproto.PlaceholderCertDir, jsonEscape(certDir))
 	raw = strings.ReplaceAll(raw, agentproto.PlaceholderDataDir, jsonEscape(dataDir))
@@ -34,6 +35,9 @@ func RenderCore(cc agentproto.CoreConfig, certDir, dataDir string, blocked map[s
 	cfg["log"] = lg
 	if len(blocked) > 0 {
 		filterIdentities(cfg, blocked)
+	}
+	if cc.DNSAuto {
+		applyDNSAuto(cfg, dnsStatus)
 	}
 	return json.Marshal(cfg)
 }

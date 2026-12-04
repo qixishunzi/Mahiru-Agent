@@ -1,12 +1,21 @@
 package xrayrt
 
 // Xray features compiled into the agent. This mirrors main/distro/all of
-// Xray-core minus the CLI, the gRPC commander services and the TOML / YAML /
-// remote config loaders, which an embedded core does not need.
+// Xray-core minus the CLI and the TOML / YAML / remote config loaders, which
+// an embedded core does not need. The gRPC API (commander) and metrics are
+// there for the panel's 指标统计 / gRPC switches; the agent itself does not
+// use them.
 import (
+	_ "github.com/xtls/xray-core/app/commander"
 	_ "github.com/xtls/xray-core/app/dispatcher"
+	_ "github.com/xtls/xray-core/app/log/command"
+	_ "github.com/xtls/xray-core/app/metrics"
+	_ "github.com/xtls/xray-core/app/observatory/command"
+	_ "github.com/xtls/xray-core/app/proxyman/command"
 	_ "github.com/xtls/xray-core/app/proxyman/inbound"
 	_ "github.com/xtls/xray-core/app/proxyman/outbound"
+	_ "github.com/xtls/xray-core/app/router/command"
+	_ "github.com/xtls/xray-core/app/stats/command"
 
 	_ "github.com/xtls/xray-core/app/dns"
 	_ "github.com/xtls/xray-core/app/geodata"

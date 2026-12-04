@@ -84,6 +84,7 @@ func (b *bucket) wait(ctx context.Context, n int) error {
 
 type device struct {
 	conns    int
+	first    time.Time // first connection: the older devices keep their slots when the limit drops
 	lastSeen time.Time
 }
 
@@ -92,7 +93,8 @@ type userState struct {
 	conns      int
 	nodeConns  map[string]int // node id -> live connections
 	devices    map[string]*device
-	upN, downN atomic.Int64 // bytes since the last Usage
+	open       map[*conn]struct{} // live connections, so a lowered limit can cut the surplus
+	upN, downN atomic.Int64       // bytes since the last Usage
 	// bytes since the last OnlineUsers (the panel's live speed per user)
 	liveUp, liveDown atomic.Int64
 	// bytes since the last AutoTick (自动限速)
@@ -134,6 +136,7 @@ type Limiter struct {
 	cluster  map[string]*clusterEntry          // user id -> the other servers (under mu)
 	usageAt  time.Time                         // the previous Usage
 	onlineAt time.Time                         // the previous OnlineUsers
+	seq      uint64                            // admission counter (under mu)
 	auto     map[string][]agentproto.AutoLimit // user id -> 自动限速 rules
 	autoSt   map[string]*autoUser              // user id -> rule state and active slowdown
 	autoAt   time.Time                         // the previous AutoTick
@@ -228,6 +231,7 @@ func (l *Limiter) SetLimits(users map[string]UserLimit, nodes map[string]NodeLim
 	l.users, l.nodes = users, nodes
 	for id := range l.ustate {
 		l.setUserRate(id)
+		l.enforce(id)
 	}
 	for id, st := range l.nstate {
 		n := nodes[id]
@@ -357,7 +361,7 @@ func (l *Limiter) Admit(ctx context.Context, in *session.Inbound) (dispatcher.Sh
 	lim := l.users[key]
 	st := l.ustate[key]
 	if st == nil {
-		st = &userState{devices: map[string]*device{}}
+		st = &userState{devices: map[string]*device{}, open: map[*conn]struct{}{}}
 		l.ustate[key] = st
 		l.setUserRate(key)
 	}
@@ -412,7 +416,7 @@ func (l *Limiter) Admit(ctx context.Context, in *session.Inbound) (dispatcher.Sh
 	if ip != "" {
 		d := st.devices[ip]
 		if d == nil {
-			d = &device{}
+			d = &device{first: now}
 			st.devices[ip] = d
 		}
 		d.conns++
@@ -434,7 +438,9 @@ func (l *Limiter) Admit(ctx context.Context, in *session.Inbound) (dispatcher.Sh
 		}
 		ipc.refs++
 	}
-	c := &conn{l: l, ctx: ctx, identity: identity, nid: nid, user: st, node: ns, ip: ip, ipc: ipc, rec: rec, budget: bud}
+	l.seq++
+	c := &conn{l: l, ctx: ctx, identity: identity, nid: nid, user: st, node: ns, ip: ip, ipc: ipc, rec: rec, budget: bud, seq: l.seq}
+	st.open[c] = struct{}{}
 	if rec != nil {
 		c.id, c.start = l.liveSeq.Add(1), now
 		l.live.Store(c, struct{}{})
@@ -457,11 +463,25 @@ type conn struct {
 	up, down atomic.Int64
 	id       uint64    // live connection id (monitoring on)
 	start    time.Time // admitted at (monitoring on)
+	seq      uint64    // admission order
+	cut      atomic.Pointer[error]
+	released bool // counted out already (cut by a lowered limit; under Limiter.mu)
+}
+
+// cutErr is why a lowered limit ended the connection (nil: it may run).
+func (c *conn) cutErr() error {
+	if e := c.cut.Load(); e != nil {
+		return *e
+	}
+	return nil
 }
 
 func (c *conn) Uplink(n int32) error {
 	if c.l.isBlocked(c.identity) || !c.budget.spend(n) {
 		return ErrBlocked
+	}
+	if err := c.cutErr(); err != nil {
+		return err
 	}
 	if c.user == nil {
 		return nil
@@ -487,6 +507,9 @@ func (c *conn) Uplink(n int32) error {
 func (c *conn) Downlink(n int32) error {
 	if c.l.isBlocked(c.identity) || !c.budget.spend(n) {
 		return ErrBlocked
+	}
+	if err := c.cutErr(); err != nil {
+		return err
 	}
 	if c.user == nil {
 		return nil
@@ -519,17 +542,85 @@ func (c *conn) Close() {
 	}
 	c.l.mu.Lock()
 	defer c.l.mu.Unlock()
+	if c.ipc != nil {
+		c.ipc.refs--
+	}
+	c.release()
+}
+
+// release takes the connection out of its user's counts (under Limiter.mu).
+func (c *conn) release() {
+	if c.released {
+		return
+	}
+	c.released = true
+	delete(c.user.open, c)
 	c.user.conns--
 	if c.user.nodeConns[c.nid]--; c.user.nodeConns[c.nid] <= 0 {
 		delete(c.user.nodeConns, c.nid)
-	}
-	if c.ipc != nil {
-		c.ipc.refs--
 	}
 	if d := c.user.devices[c.ip]; d != nil {
 		d.conns--
 		d.lastSeen = c.l.now()
 	}
+}
+
+// enforce applies a user's connection and device limits to the connections
+// already open (under mu): when a limit drops below what is in use, the
+// newest connections and the newest devices are cut. A cut connection stops
+// counting at once and ends on its next read or write. Only this server's
+// connections are looked at: the other servers enforce their own.
+func (l *Limiter) enforce(key string) {
+	st := l.ustate[key]
+	if st == nil || len(st.open) == 0 {
+		return
+	}
+	lim := l.users[key]
+	if lim.MaxIPs > 0 {
+		var ips []string
+		for ip, d := range st.devices {
+			if d.conns > 0 {
+				ips = append(ips, ip)
+			}
+		}
+		if len(ips) > lim.MaxIPs {
+			sort.Slice(ips, func(i, j int) bool {
+				a, b := st.devices[ips[i]], st.devices[ips[j]]
+				if !a.first.Equal(b.first) {
+					return a.first.Before(b.first)
+				}
+				return ips[i] < ips[j]
+			})
+			drop := map[string]bool{}
+			for _, ip := range ips[lim.MaxIPs:] {
+				drop[ip] = true
+			}
+			for c := range st.open {
+				if drop[c.ip] {
+					c.cutBy(ErrTooManyDevices)
+				}
+			}
+			for ip := range drop {
+				delete(st.devices, ip)
+			}
+		}
+	}
+	if lim.MaxConns > 0 && st.conns > lim.MaxConns {
+		cs := make([]*conn, 0, len(st.open))
+		for c := range st.open {
+			cs = append(cs, c)
+		}
+		sort.Slice(cs, func(i, j int) bool { return cs[i].seq < cs[j].seq })
+		for _, c := range cs[lim.MaxConns:] {
+			c.cutBy(ErrTooManyConns)
+		}
+	}
+}
+
+// cutBy ends the connection because of err (under Limiter.mu).
+func (c *conn) cutBy(err error) {
+	c.cut.Store(&err)
+	c.release()
 }
 
 // userOf is the user id of a state key ("<user>" or "<user>/<node>").

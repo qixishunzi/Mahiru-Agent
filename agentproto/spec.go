@@ -49,6 +49,10 @@ type ServerCapabilities struct {
 	PackageMgr     string                    `json:"package_manager,omitempty"`
 	Root           bool                      `json:"root"`
 	ForwardEngines []string                  `json:"forward_engines,omitempty"`
+	// XrayManage: the agent keeps a stopped Xray stopped across bundles,
+	// has Xray's metrics and gRPC API services, and understands
+	// CoreConfig.DNSAuto (agent 0.1.1+)
+	XrayManage bool `json:"xray_manage,omitempty"`
 }
 
 // CoreCapability is one proxy core on a server.

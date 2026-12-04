@@ -155,13 +155,16 @@ func (t *TaskRunner) exec(ctx context.Context, task agentproto.Task, progress fu
 	case agentproto.TaskCoreInstall, agentproto.TaskCoreUninstall:
 		return nil, fmt.Errorf("xray %s is built into the agent; upgrade the agent to change it", xrayrt.Version())
 	case agentproto.TaskCoreRestart, agentproto.TaskCoreStart:
-		if err := t.A.applier.RestartCore(ctx); err != nil {
+		if err := t.A.applier.StartCore(ctx); err != nil {
 			return nil, err
 		}
 		return map[string]any{"instance_id": t.A.applier.CoreInstanceID()}, nil
 	case agentproto.TaskCoreStop:
-		t.A.xr.Stop()
-		return nil, nil
+		return nil, t.A.applier.StopCore()
+	case agentproto.TaskDNSDetect:
+		env := DetectDNS(3 * time.Second)
+		t.A.applier.SetDNSEnv(ctx, env)
+		return map[string]any{"status": env.Status, "sample_ips": env.SampleIPs}, nil
 	case agentproto.TaskServiceReload:
 		if pstr(p, "name") != "nginx" {
 			return nil, errors.New("only the nginx service can be reloaded")

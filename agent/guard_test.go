@@ -56,7 +56,7 @@ func TestRenderCoreRemovesBlockedIdentities(t *testing.T) {
 	xray := `{"inbounds":[{"tag":"in","settings":{"clients":[{"id":"1","email":"u.a.n"},{"id":"2","email":"u.b.n"}]},
 	  "streamSettings":{"tlsSettings":{"certificates":[{"certificateFile":"{{MAHIRU_CERT_DIR}}/c/fullchain.pem"}]}}}],
 	  "routing":{"rules":[{"user":["u.a.n"],"outboundTag":"special"},{"user":["u.a.n","u.b.n"],"outboundTag":"x"},{"domain":["domain:a.com"],"outboundTag":"y"}]}}`
-	out, err := RenderCore(agentproto.CoreConfig{Config: json.RawMessage(xray)}, "/var/lib/m/certs", "/var/lib/m", map[string]bool{"u.a.n": true})
+	out, err := RenderCore(agentproto.CoreConfig{Config: json.RawMessage(xray)}, "/var/lib/m/certs", "/var/lib/m", map[string]bool{"u.a.n": true}, "")
 	if err != nil {
 		t.Fatal(err)
 	}

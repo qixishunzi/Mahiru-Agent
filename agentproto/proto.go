@@ -149,6 +149,23 @@ type CoreStatus struct {
 	Since      time.Time `json:"since"`
 	Error      string    `json:"error,omitempty"`
 	Restarts   int       `json:"restarts"`
+	// Stopped: stopped from the panel; it stays stopped (also across new
+	// configurations and agent restarts) until started again
+	Stopped bool `json:"stopped,omitempty"`
+}
+
+// DNS environments (DNSEnv.Status).
+const (
+	DNSNormal      = "normal"
+	DNSFakeIP      = "fake_ip"     // the system resolver answers 198.18.0.0/15 (a Fake-IP proxy on the host)
+	DNSUnreachable = "unreachable" // the system resolver answers nothing
+)
+
+// DNSEnv is what the server's own resolver does.
+type DNSEnv struct {
+	Status    string    `json:"status"`
+	SampleIPs []string  `json:"sample_ips,omitempty"`
+	CheckedAt time.Time `json:"checked_at"`
 }
 
 // TargetHealth is the health of one forward target.
@@ -184,6 +201,8 @@ type Heartbeat struct {
 	// identity used that are not in a traffic batch yet, so live totals need
 	// not wait for the next batch (display only: billing uses the batches)
 	Pending map[string]PendingTraffic `json:"pending,omitempty"`
+	// DNS is the last check of the server's resolver
+	DNS *DNSEnv `json:"dns,omitempty"`
 }
 
 // PendingTraffic is traffic counted but not yet sent in a traffic batch.
@@ -390,6 +409,10 @@ type CoreConfig struct {
 	Config     json.RawMessage `json:"config"`
 	Listen     []PortSpec      `json:"listen"` // ports the instance must listen on (for verification)
 	Identities []string        `json:"identities,omitempty"`
+	// DNSAuto: the configuration has no dns section and the agent fills one
+	// in when the server's own resolver is unusable (DNSEnv): Fake-IP
+	// answers or no answers at all
+	DNSAuto bool `json:"dns_auto,omitempty"`
 }
 
 // PortSpec is a listening socket.
@@ -670,12 +693,15 @@ const (
 	// binary, configuration, data, Mahiru's nftables tables, mh* links and
 	// nginx files), run detached so it outlives the agent it stops.
 	TaskAgentUninstall = "agent.uninstall"
+	// TaskDNSDetect checks the server's resolver again (DNSEnv) and, when
+	// the result changed, re-renders a configuration in DNS auto mode.
+	TaskDNSDetect = "dns.detect"
 )
 
 // TaskKinds is the whitelist of task kinds.
 var TaskKinds = []string{TaskCoreInstall, TaskCoreUninstall, TaskCoreRestart, TaskCoreStop, TaskCoreStart,
 	TaskServiceReload, TaskNginxInstall, TaskSpeedtest, TaskProbeEgress, TaskTraceroute, TaskMTR,
-	TaskAgentUpgrade, TaskLogsTail, TaskOutboundTest, TaskRealityProbe, TaskPanelSwitch, TaskAgentUninstall}
+	TaskAgentUpgrade, TaskLogsTail, TaskOutboundTest, TaskRealityProbe, TaskPanelSwitch, TaskAgentUninstall, TaskDNSDetect}
 
 // ValidTaskKind reports whether k is whitelisted.
 func ValidTaskKind(k string) bool {
