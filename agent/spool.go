@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -139,6 +141,9 @@ func (s *Spool) enforceLimit() {
 		kb.IPs = append(kb.IPs, *v)
 	}
 	kb.PeriodStart, kb.PeriodEnd = start, end
+	var rnd [8]byte
+	_, _ = rand.Read(rnd[:])
+	kb.BatchID = fmt.Sprintf("%s:%s-m%s:%d", s.serverID, s.bootID, hex.EncodeToString(rnd[:]), kb.Seq)
 	raw, _ := json.Marshal(kb)
 	if writeSync(filepath.Join(s.dir, keep), raw) == nil {
 		for _, f := range merge[:len(merge)-1] {
@@ -200,22 +205,25 @@ func (s *Spool) Count() int {
 	return len(s.files())
 }
 
-// Ack removes an acknowledged batch.
-func (s *Spool) Ack(batchID string) {
+// Ack removes an acknowledged batch and returns it if it existed on disk.
+func (s *Spool) Ack(batchID string) *agentproto.TrafficBatch {
 	i := strings.LastIndexByte(batchID, ':')
 	if i < 0 {
-		return
+		return nil
 	}
 	seq, err := strconv.ParseInt(batchID[i+1:], 10, 64)
 	if err != nil {
-		return
+		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := filepath.Join(s.dir, fmt.Sprintf("%020d.json", seq))
 	if b, err := s.read(filepath.Base(p)); err == nil && b.BatchID == batchID {
-		os.Remove(p)
+		if os.Remove(p) == nil {
+			return b
+		}
 	}
+	return nil
 }
 
 func writeSync(path string, data []byte) error {

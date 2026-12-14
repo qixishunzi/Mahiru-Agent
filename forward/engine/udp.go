@@ -21,12 +21,27 @@ type udpSession struct {
 	target   *balancer.Target
 	last     time.Time
 	mu       sync.Mutex
+	once     sync.Once
+}
+
+func (s *udpSession) closeUp() {
+	s.once.Do(func() {
+		s.upstream.Close()
+	})
 }
 
 func (r *rule) udpLoop(ln *net.UDPConn, offset int) {
 	defer r.wg.Done()
 	sessions := map[string]*udpSession{}
 	var mu sync.Mutex
+	removeSession := func(key string, s *udpSession) {
+		s.closeUp()
+		mu.Lock()
+		if sessions[key] == s {
+			delete(sessions, key)
+		}
+		mu.Unlock()
+	}
 	idle := time.Duration(r.spec.IdleTimeoutSec) * time.Second
 	if idle <= 0 || idle > 5*time.Minute {
 		idle = 60 * time.Second
@@ -40,7 +55,7 @@ func (r *rule) udpLoop(ln *net.UDPConn, offset int) {
 			case <-r.ctx.Done():
 				mu.Lock()
 				for k, s := range sessions {
-					s.upstream.Close()
+					s.closeUp()
 					delete(sessions, k)
 				}
 				mu.Unlock()
@@ -53,7 +68,7 @@ func (r *rule) udpLoop(ln *net.UDPConn, offset int) {
 					stale := now.Sub(s.last) > idle
 					s.mu.Unlock()
 					if stale {
-						s.upstream.Close()
+						s.closeUp()
 						delete(sessions, k)
 					}
 				}
@@ -103,21 +118,16 @@ func (r *rule) udpLoop(ln *net.UDPConn, offset int) {
 			r.newConns.Add(1)
 			t.Acquire()
 			r.wg.Add(1)
-			go func(s *udpSession, client *net.UDPAddr) {
+			go func(s *udpSession, client *net.UDPAddr, key string) {
 				defer r.wg.Done()
 				defer r.conns.Add(-1)
 				defer s.target.Release()
+				defer removeSession(key, s)
 				rb := make([]byte, 64<<10)
 				for {
 					s.upstream.SetReadDeadline(time.Now().Add(idle))
 					m, err := s.upstream.Read(rb)
-					if err != nil {
-						s.upstream.Close()
-						mu.Lock()
-						if sessions[client.String()] == s {
-							delete(sessions, client.String())
-						}
-						mu.Unlock()
+					if err != nil || r.quotaExhausted() {
 						return
 					}
 					if r.downLim != nil {
@@ -133,8 +143,11 @@ func (r *rule) udpLoop(ln *net.UDPConn, offset int) {
 					s.mu.Lock()
 					s.last = time.Now()
 					s.mu.Unlock()
+					if r.quotaExhausted() {
+						return
+					}
 				}
-			}(s, src)
+			}(s, src, key)
 		}
 		mu.Unlock()
 		if r.upLim != nil && waitN(r.ctx, r.upLim, n) != nil {
@@ -146,6 +159,8 @@ func (r *rule) udpLoop(ln *net.UDPConn, offset int) {
 			s.mu.Lock()
 			s.last = time.Now()
 			s.mu.Unlock()
+		} else {
+			removeSession(key, s)
 		}
 	}
 }

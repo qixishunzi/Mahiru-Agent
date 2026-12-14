@@ -5,12 +5,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -49,11 +51,44 @@ func useGeoDir(dataDir string) {
 
 // geoNeeds lists the geo databases a rendered configuration refers to.
 func geoNeeds(cfg []byte) []string {
+	var needIP, needSite bool
+	check := func(raw string) {
+		d := strings.TrimPrefix(raw, "!")
+		if strings.HasPrefix(d, "geoip:") {
+			needIP = true
+		}
+		if strings.HasPrefix(d, "geosite:") {
+			needSite = true
+		}
+	}
+	var walk func(any)
+	walk = func(v any) {
+		switch t := v.(type) {
+		case string:
+			check(t)
+		case []any:
+			for _, e := range t {
+				walk(e)
+			}
+		case map[string]any:
+			for k, e := range t {
+				check(k)
+				walk(e)
+			}
+		}
+	}
+	var parsed any
+	if json.Unmarshal(cfg, &parsed) == nil {
+		walk(parsed)
+	} else {
+		needIP = bytes.Contains(cfg, []byte(`"geoip:`)) || bytes.Contains(cfg, []byte(`"!geoip:`))
+		needSite = bytes.Contains(cfg, []byte(`"geosite:`)) || bytes.Contains(cfg, []byte(`"!geosite:`))
+	}
 	var out []string
-	if bytes.Contains(cfg, []byte(`"geoip:`)) || bytes.Contains(cfg, []byte(`"!geoip:`)) {
+	if needIP {
 		out = append(out, "geoip.dat")
 	}
-	if bytes.Contains(cfg, []byte(`"geosite:`)) {
+	if needSite {
 		out = append(out, "geosite.dat")
 	}
 	return out

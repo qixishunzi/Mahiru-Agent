@@ -28,16 +28,24 @@ import (
 
 // Conn maintains the panel connection (WebSocket with HTTP polling fallback).
 type Conn struct {
-	cfg     *Config
-	cfgMu   sync.Mutex
-	httpc   *http.Client
-	out     chan agentproto.Envelope
-	Handler func(env agentproto.Envelope)
-	Hello   func() agentproto.Envelope
+	cfg      *Config
+	cfgMu    sync.Mutex
+	httpc    *http.Client
+	httpcPtr atomic.Pointer[http.Client]
+	out      chan agentproto.Envelope
+	retryMu  sync.Mutex
+	retryOut []agentproto.Envelope
+	Handler  func(env agentproto.Envelope)
+	Hello    func() agentproto.Envelope
 
 	connected   atomic.Bool
-	lastContact atomic.Int64
+	lastContact atomic.Pointer[time.Time]
 	via         atomic.Value // string
+
+	// tunable intervals (0 uses defaults; overridden in unit tests)
+	wsConfirmWait   time.Duration
+	wsPingInterval  time.Duration
+	pollMinInterval time.Duration
 
 	// panel address switching and fallback (panelswitch.go), under cfgMu
 	kick   chan struct{}
@@ -95,17 +103,85 @@ func TLSConfig(cfg *Config) (*tls.Config, error) {
 	return tc, nil
 }
 
-// NewConn builds the connection with the configured TLS settings.
-func NewConn(cfg *Config) (*Conn, error) {
+func buildPanelClient(cfg *Config) (*http.Client, error) {
 	tc, err := TLSConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
 	tr := &http.Transport{TLSClientConfig: tc, Proxy: nil, ForceAttemptHTTP2: true, IdleConnTimeout: 90 * time.Second,
 		TLSHandshakeTimeout: 15 * time.Second, ResponseHeaderTimeout: 40 * time.Second}
-	c := &Conn{cfg: cfg, httpc: &http.Client{Transport: tr}, out: make(chan agentproto.Envelope, 1024), kick: make(chan struct{}, 1)}
+	return &http.Client{Transport: tr}, nil
+}
+
+// NewConn builds the connection with the configured TLS settings.
+func NewConn(cfg *Config) (*Conn, error) {
+	hc, err := buildPanelClient(cfg)
+	if err != nil {
+		return nil, err
+	}
+	c := &Conn{cfg: cfg, httpc: hc, out: make(chan agentproto.Envelope, 1024), kick: make(chan struct{}, 1)}
+	c.httpcPtr.Store(hc)
 	c.via.Store("")
 	return c, nil
+}
+
+func (c *Conn) httpClient() *http.Client {
+	if hc := c.httpcPtr.Load(); hc != nil {
+		return hc
+	}
+	return c.httpc
+}
+
+func (c *Conn) setHTTPClientLocked(hc *http.Client) {
+	c.httpc = hc
+	c.httpcPtr.Store(hc)
+}
+
+func (c *Conn) wsConfirmDelay() time.Duration {
+	if c.wsConfirmWait > 0 {
+		return c.wsConfirmWait
+	}
+	return 2 * time.Second
+}
+
+func (c *Conn) wsPingEvery() time.Duration {
+	if c.wsPingInterval > 0 {
+		return c.wsPingInterval
+	}
+	return 20 * time.Second
+}
+
+func (c *Conn) pollMinWait() time.Duration {
+	if c.pollMinInterval > 0 {
+		return c.pollMinInterval
+	}
+	return time.Second
+}
+
+func (c *Conn) prependRetry(msgs []agentproto.Envelope) {
+	if len(msgs) == 0 {
+		return
+	}
+	c.retryMu.Lock()
+	cp := make([]agentproto.Envelope, 0, len(msgs)+len(c.retryOut))
+	cp = append(cp, msgs...)
+	cp = append(cp, c.retryOut...)
+	if len(cp) > 2048 {
+		cp = cp[:2048]
+	}
+	c.retryOut = cp
+	c.retryMu.Unlock()
+}
+
+func (c *Conn) popRetry() (agentproto.Envelope, bool) {
+	c.retryMu.Lock()
+	defer c.retryMu.Unlock()
+	if len(c.retryOut) == 0 {
+		return agentproto.Envelope{}, false
+	}
+	env := c.retryOut[0]
+	c.retryOut = c.retryOut[1:]
+	return env, true
 }
 
 // Connected reports whether a session is up.
@@ -114,16 +190,18 @@ func (c *Conn) Connected() bool { return c.connected.Load() }
 // Via returns the transport in use.
 func (c *Conn) Via() string { return c.via.Load().(string) }
 
-// LastContact returns the time of the last successful exchange.
+// LastContact returns the time of the last successful exchange (monotonic reading preserved).
 func (c *Conn) LastContact() time.Time {
-	v := c.lastContact.Load()
-	if v == 0 {
-		return time.Time{}
+	if p := c.lastContact.Load(); p != nil {
+		return *p
 	}
-	return time.Unix(v, 0)
+	return time.Time{}
 }
 
-func (c *Conn) touch() { c.lastContact.Store(time.Now().Unix()) }
+func (c *Conn) touch() {
+	now := time.Now()
+	c.lastContact.Store(&now)
+}
 
 // Send enqueues a message. Non-critical messages are dropped when the queue
 // is full; traffic batches are safe because they live in the spool.
@@ -222,7 +300,7 @@ func (c *Conn) runWS(ctx context.Context) error {
 	hdr.Set("Authorization", c.authHeader())
 	hdr.Set("User-Agent", "mahiru-agent")
 	wsURL, _ := c.endpoints()
-	conn, resp, err := websocket.Dial(dctx, wsURL, &websocket.DialOptions{HTTPClient: c.httpc, HTTPHeader: hdr,
+	conn, resp, err := websocket.Dial(dctx, wsURL, &websocket.DialOptions{HTTPClient: c.httpClient(), HTTPHeader: hdr,
 		CompressionMode: websocket.CompressionContextTakeover})
 	cancel()
 	if err != nil {
@@ -233,10 +311,6 @@ func (c *Conn) runWS(ctx context.Context) error {
 	}
 	conn.SetReadLimit(64 << 20)
 	defer conn.Close(websocket.StatusNormalClosure, "")
-	c.connected.Store(true)
-	c.touch()
-	slog.Info("connected to panel", "via", "ws")
-	c.markUp()
 	sctx, scancel := context.WithCancel(ctx)
 	defer scancel()
 	write := func(env agentproto.Envelope) error {
@@ -250,7 +324,16 @@ func (c *Conn) runWS(ctx context.Context) error {
 			return err
 		}
 	}
-	errc := make(chan error, 3)
+	var confirmed sync.Once
+	confirmUp := func() {
+		confirmed.Do(func() {
+			c.connected.Store(true)
+			c.touch()
+			slog.Info("connected to panel", "via", "ws")
+			c.markUp()
+		})
+	}
+	errc := make(chan error, 4)
 	go func() {
 		select {
 		case <-sctx.Done():
@@ -260,17 +343,21 @@ func (c *Conn) runWS(ctx context.Context) error {
 	}()
 	go func() {
 		for {
+			if env, ok := c.popRetry(); ok {
+				if err := write(env); err != nil {
+					c.prependRetry([]agentproto.Envelope{env})
+					errc <- err
+					return
+				}
+				continue
+			}
 			select {
 			case <-sctx.Done():
 				errc <- sctx.Err()
 				return
 			case env := <-c.out:
 				if err := write(env); err != nil {
-					// requeue (best effort) so it is retried on reconnect
-					select {
-					case c.out <- env:
-					default:
-					}
+					c.prependRetry([]agentproto.Envelope{env})
 					errc <- err
 					return
 				}
@@ -284,10 +371,48 @@ func (c *Conn) runWS(ctx context.Context) error {
 				errc <- err
 				return
 			}
-			c.touch()
 			var env agentproto.Envelope
-			if json.Unmarshal(data, &env) == nil && c.Handler != nil {
-				c.Handler(env)
+			if json.Unmarshal(data, &env) == nil && env.Type != "" {
+				c.touch()
+				confirmUp()
+				if c.Handler != nil {
+					c.Handler(env)
+				}
+			}
+		}
+	}()
+	go func() {
+		t := time.NewTimer(c.wsConfirmDelay())
+		select {
+		case <-sctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+			pctx, pc := context.WithTimeout(sctx, 10*time.Second)
+			perr := conn.Ping(pctx)
+			pc()
+			if perr != nil {
+				errc <- perr
+				return
+			}
+			c.touch()
+			confirmUp()
+		}
+		ticker := time.NewTicker(c.wsPingEvery())
+		defer ticker.Stop()
+		for {
+			select {
+			case <-sctx.Done():
+				return
+			case <-ticker.C:
+				pctx, pc := context.WithTimeout(sctx, 10*time.Second)
+				perr := conn.Ping(pctx)
+				pc()
+				if perr != nil {
+					errc <- perr
+					return
+				}
+				c.touch()
 			}
 		}
 	}()
@@ -306,16 +431,27 @@ func (c *Conn) runPoll(ctx context.Context, until time.Time) error {
 			return errKicked
 		default:
 		}
+		iterStart := time.Now()
 		_, pollURL := c.endpoints()
 		var batch []agentproto.Envelope
+		var drained []agentproto.Envelope
 		if first && c.Hello != nil {
 			batch = append(batch, c.Hello())
+		}
+		for len(batch) < 100 {
+			if env, ok := c.popRetry(); ok {
+				batch = append(batch, env)
+				drained = append(drained, env)
+				continue
+			}
+			break
 		}
 	drain:
 		for len(batch) < 100 {
 			select {
 			case env := <-c.out:
 				batch = append(batch, env)
+				drained = append(drained, env)
 			default:
 				break drain
 			}
@@ -324,26 +460,27 @@ func (c *Conn) runPoll(ctx context.Context, until time.Time) error {
 		if batch == nil {
 			body = []byte("[]")
 		}
-		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, pollURL, bytes.NewReader(body))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, pollURL, bytes.NewReader(body))
+		if err != nil {
+			c.prependRetry(drained)
+			return err
+		}
 		req.Header.Set("Authorization", c.authHeader())
 		req.Header.Set("Content-Type", "application/json")
-		resp, err := c.httpc.Do(req)
+		resp, err := c.httpClient().Do(req)
 		if err != nil {
-			for _, e := range batch {
-				select {
-				case c.out <- e:
-				default:
-				}
-			}
+			c.prependRetry(drained)
 			return err
 		}
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 		resp.Body.Close()
-		if resp.StatusCode != 200 {
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			c.prependRetry(drained)
 			return fmt.Errorf("poll: HTTP %d", resp.StatusCode)
 		}
-		if err != nil {
-			return err
+		if rerr != nil {
+			c.prependRetry(drained)
+			return rerr
 		}
 		if first {
 			c.connected.Store(true)
@@ -356,6 +493,15 @@ func (c *Conn) runPoll(ctx context.Context, until time.Time) error {
 		if json.Unmarshal(raw, &in) == nil && c.Handler != nil {
 			for _, env := range in {
 				c.Handler(env)
+			}
+		}
+		if wait := c.pollMinWait() - time.Since(iterStart); wait > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-c.kick:
+				return errKicked
+			case <-time.After(wait):
 			}
 		}
 	}
@@ -428,7 +574,7 @@ func (c *Conn) fetchGeoOnce(ctx context.Context, name, have string) ([]byte, str
 	if have != "" {
 		req.Header.Set("If-None-Match", `"`+have+`"`)
 	}
-	resp, err := c.httpc.Do(req)
+	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return nil, "", err
 	}

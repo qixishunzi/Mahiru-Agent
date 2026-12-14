@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"debug/elf"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/qixishunzi/Mahiru-Agent/agent/xrayrt"
@@ -28,12 +31,13 @@ import (
 
 // TaskRunner executes whitelisted structured tasks. There is no generic shell.
 type TaskRunner struct {
-	A       *Agent
-	mu      sync.Mutex
-	running map[string]context.CancelFunc
-	done    map[string]agentproto.TaskResult // idempotency cache
-	order   []string
-	sem     chan struct{}
+	A        *Agent
+	mu       sync.Mutex
+	running  map[string]context.CancelFunc
+	done     map[string]agentproto.TaskResult // idempotency cache
+	order    []string
+	sem      chan struct{}
+	execHook func(ctx context.Context, task agentproto.Task, progress func(int, string)) (map[string]any, error)
 }
 
 func newTaskRunner(a *Agent) *TaskRunner {
@@ -92,11 +96,19 @@ func (t *TaskRunner) Run(task agentproto.Task) {
 		t.sem <- struct{}{}
 		defer func() { <-t.sem }()
 		defer cancel()
-		progress := func(p int, msg string) {
+		rawProgress := func(p int, msg string) {
 			t.A.conn.Send(agentproto.TypeTaskProg, agentproto.TaskProgress{TaskID: task.TaskID, Progress: p, Message: redact.String(msg)})
 		}
-		progress(1, "started")
-		result, err := t.exec(ctx, task, progress)
+		var progressed atomic.Bool
+		progress := func(p int, msg string) {
+			progressed.Store(true)
+			rawProgress(p, msg)
+		}
+		rawProgress(1, "started")
+		result, err := t.safeExec(ctx, task, progress)
+		if err == nil && !progressed.Load() {
+			rawProgress(100, "")
+		}
 		res := agentproto.TaskResult{TaskID: task.TaskID, Status: agentproto.TaskSucceeded, Result: result}
 		if err != nil {
 			res.Status = agentproto.TaskFailed
@@ -148,6 +160,18 @@ func pint(p map[string]any, k string, def int) int {
 }
 
 var reHostPort = regexp.MustCompile(`^[A-Za-z0-9.\-:\[\]]+$`)
+
+func (t *TaskRunner) safeExec(ctx context.Context, task agentproto.Task, progress func(int, string)) (result map[string]any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("task panic: %v", r)
+		}
+	}()
+	if t.execHook != nil {
+		return t.execHook(ctx, task, progress)
+	}
+	return t.exec(ctx, task, progress)
+}
 
 func (t *TaskRunner) exec(ctx context.Context, task agentproto.Task, progress func(int, string)) (map[string]any, error) {
 	p := task.Params
@@ -223,7 +247,7 @@ func (t *TaskRunner) exec(ctx context.Context, task agentproto.Task, progress fu
 		return t.uninstall(ctx, progress)
 	case agentproto.TaskPanelSwitch:
 		progress(30, "checking "+pstr(p, "panel_url"))
-		return t.A.conn.SwitchPanel(ctx, pstr(p, "panel_url"))
+		return t.A.conn.SwitchPanel(ctx, pstr(p, "panel_url"), pstr(p, "panel_pin"))
 	}
 	return nil, fmt.Errorf("task kind %q is not allowed", task.Kind)
 }
@@ -259,6 +283,9 @@ func installPackage(ctx context.Context, pkg string, progress func(int, string))
 }
 
 func tail(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
 	if len(s) > n {
 		return s[len(s)-n:]
 	}
@@ -300,7 +327,10 @@ func speedtest(ctx context.Context, p map[string]any, progress func(int, string)
 		fails := 0
 		hc := &http.Client{Timeout: 10 * time.Second}
 		for i := 0; i < count; i++ {
-			req, _ := http.NewRequestWithContext(ctx, http.MethodHead, target, nil)
+			req, err := http.NewRequestWithContext(ctx, http.MethodHead, target, nil)
+			if err != nil {
+				return nil, err
+			}
 			start := time.Now()
 			resp, err := hc.Do(req)
 			if err != nil {
@@ -322,7 +352,10 @@ func speedtest(ctx context.Context, p map[string]any, progress func(int, string)
 		dur := time.Duration(min(pint(p, "max_seconds", 15), 60)) * time.Second
 		cctx, cancel := context.WithTimeout(ctx, dur)
 		defer cancel()
-		req, _ := http.NewRequestWithContext(cctx, http.MethodGet, target, nil)
+		req, err := http.NewRequestWithContext(cctx, http.MethodGet, target, nil)
+		if err != nil {
+			return nil, err
+		}
 		start := time.Now()
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
@@ -395,7 +428,10 @@ func probeEgress(ctx context.Context, hc *http.Client) (map[string]any, error) {
 		hc = &http.Client{Timeout: 10 * time.Second}
 	}
 	for _, u := range []string{"https://api.ipify.org", "https://ifconfig.me/ip", "https://icanhazip.com"} {
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			continue
+		}
 		req.Header.Set("User-Agent", "curl/8")
 		start := time.Now()
 		resp, err := hc.Do(req)
@@ -419,8 +455,11 @@ func (t *TaskRunner) outboundTest(ctx context.Context, p map[string]any, progres
 	return ProxyTest(ctx, p, progress)
 }
 
-// tailFile returns the last n lines of a file (at most the last 1 MiB).
+// tailFile returns the last n lines of a file (at most the last 1 MiB), redacted.
 func tailFile(path string, n int) []string {
+	if n <= 0 {
+		return nil
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil
@@ -430,9 +469,16 @@ func tailFile(path string, n int) []string {
 		f.Seek(st.Size()-1<<20, io.SeekStart)
 	}
 	b, _ := io.ReadAll(f)
-	lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+	trimmed := strings.TrimRight(string(b), "\r\n")
+	if trimmed == "" {
+		return nil
+	}
+	lines := strings.Split(trimmed, "\n")
 	if len(lines) > n {
 		lines = lines[len(lines)-n:]
+	}
+	for i, line := range lines {
+		lines[i] = redact.String(strings.TrimRight(line, "\r"))
 	}
 	return lines
 }
@@ -485,12 +531,55 @@ func socks5Dialer(proxy string) func(ctx context.Context, network, addr string) 
 	}
 }
 
+func validateUpgradeURL(rawURL, panelBase string) (fromPanel bool, err error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" || u.User != nil {
+		return false, errors.New("upgrade URL must be https or on the panel host")
+	}
+	var panelU *url.URL
+	if panelBase != "" {
+		panelU, _ = url.Parse(strings.TrimSpace(panelBase))
+	}
+	samePanel := panelU != nil && panelU.Host != "" && strings.EqualFold(u.Host, panelU.Host)
+	switch {
+	case samePanel && (u.Scheme == panelU.Scheme || u.Scheme == "https") && (u.Scheme == "http" || u.Scheme == "https"):
+		return u.Scheme == panelU.Scheme, nil
+	case u.Scheme == "https":
+		return false, nil
+	default:
+		return false, errors.New("upgrade URL must be https or on the panel host")
+	}
+}
+
+func externalHTTPSClient() *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+			Proxy:                 http.ProxyFromEnvironment,
+			ForceAttemptHTTP2:     true,
+			IdleConnTimeout:       30 * time.Second,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: 40 * time.Second,
+		},
+	}
+}
+
 // upgrade replaces the agent binary after verifying its checksum; systemd
 // restarts the service. The previous binary is kept for manual rollback.
 func (t *TaskRunner) upgrade(ctx context.Context, p map[string]any, progress func(int, string)) (map[string]any, error) {
-	url, want := pstr(p, "url"), strings.ToLower(pstr(p, "sha256"))
-	if !strings.HasPrefix(url, "https://") && !strings.HasPrefix(url, t.A.cfg.PanelURL) {
-		return nil, errors.New("upgrade URL must be https or the panel URL")
+	rawURL, want := strings.TrimSpace(pstr(p, "url")), strings.ToLower(pstr(p, "sha256"))
+	panelBase := ""
+	if t.A != nil {
+		if t.A.conn != nil {
+			panelBase = t.A.conn.panelBase()
+		}
+		if panelBase == "" && t.A.cfg != nil {
+			panelBase = t.A.cfg.PanelURL
+		}
+	}
+	fromPanel, err := validateUpgradeURL(rawURL, panelBase)
+	if err != nil {
+		return nil, err
 	}
 	if len(want) != 64 {
 		return nil, errors.New("sha256 is required")
@@ -506,8 +595,15 @@ func (t *TaskRunner) upgrade(ctx context.Context, p map[string]any, progress fun
 		return map[string]any{"restart": false, "already": true}, nil
 	}
 	progress(10, "downloading")
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	resp, err := t.A.conn.httpc.Do(req)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	hc := externalHTTPSClient()
+	if fromPanel && t.A != nil && t.A.conn != nil {
+		hc = t.A.conn.httpClient()
+	}
+	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -554,6 +650,13 @@ func (t *TaskRunner) upgrade(ctx context.Context, p map[string]any, progress fun
 	progress(100, "installed; restarting")
 	go func() {
 		time.Sleep(2 * time.Second)
+		if t.A != nil {
+			cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			t.A.collect(cctx)
+			t.A.flushSpool(cctx)
+			cancel()
+			time.Sleep(200 * time.Millisecond)
+		}
 		os.Exit(0) // systemd restarts the new binary; on failure the unit can be pointed back to .old
 	}()
 	return map[string]any{"restart": true}, nil

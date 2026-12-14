@@ -87,7 +87,9 @@ func New(cfg *Config, logs *lineBuffer) (*Agent, error) {
 	a.guard.OnChange = func(blocked map[string]bool) {
 		slog.Info("access restrictions changed", "blocked", len(blocked))
 		a.lim.SetBlocked(blocked) // live connections stop at once
-		go a.applier.Reblock(context.Background())
+		if !a.applier.ReblockSuppressed() {
+			go a.applier.Reblock(context.Background())
+		}
 	}
 	a.fwd.OnHealth = func(rs []agentproto.HealthResult) {
 		a.conn.Send(agentproto.TypeHealth, agentproto.HealthReport{Results: rs})
@@ -175,11 +177,13 @@ func (a *Agent) applyLimits(acc agentproto.Access) {
 	a.lim.SetAuto(acc.Limits.Auto)
 	// traffic budgets are enforced live, byte by byte (the guard checks them
 	// only when traffic is collected)
-	budgets := map[string]int64{}
-	if acc.Policy.Enforce {
-		for _, id := range acc.Identities {
-			budgets[id.Identity] = id.BudgetBytes
-		}
+	if !acc.Policy.Enforce {
+		a.lim.SetBudgets(nil)
+		return
+	}
+	budgets := make(map[string]int64, len(acc.Identities))
+	for _, id := range acc.Identities {
+		budgets[id.Identity] = id.BudgetBytes
 	}
 	a.lim.SetBudgets(budgets)
 }
@@ -338,7 +342,7 @@ func (a *Agent) handle(env agentproto.Envelope) {
 	case agentproto.TypeAck:
 		var ack agentproto.Ack
 		if env.Decode(&ack) == nil && ack.Error == "" {
-			a.spool.Ack(ack.Ref)
+			a.ackBatch(ack.Ref)
 		}
 	case agentproto.TypeLiveWatch:
 		var w agentproto.LiveWatch
@@ -431,10 +435,9 @@ func (a *Agent) shipLive(ctx context.Context) {
 	}
 	var list []agentproto.LiveConn
 	a.lim.Live(func(c limiter.Live) {
-		host, port, network := trafficmon.Target(c.Ctx)
-		in, out := trafficmon.Route(c.Ctx)
-		list = append(list, agentproto.LiveConn{ID: c.ID, Identity: c.Identity, Source: c.IP, Host: host, Port: port,
-			Network: network, Protocol: trafficmon.Protocol(c.Ctx), Inbound: in, Outbound: out, Start: c.Start.Unix(), Up: c.Up, Down: c.Down})
+		r := c.Route
+		list = append(list, agentproto.LiveConn{ID: c.ID, Identity: c.Identity, Source: c.IP, Host: r.Host, Port: r.Port,
+			Network: r.Network, Protocol: r.Protocol, Inbound: r.InboundTag, Outbound: r.OutboundTag, Start: c.Start.Unix(), Up: c.Up, Down: c.Down})
 	})
 	total := len(list)
 	sort.Slice(list, func(i, j int) bool { return list[i].Up+list[i].Down > list[j].Up+list[j].Down })
@@ -442,6 +445,25 @@ func (a *Agent) shipLive(ctx context.Context) {
 		list = list[:MaxLive]
 	}
 	a.conn.Send(agentproto.TypeLiveConns, agentproto.LiveConns{At: time.Now().Unix(), Total: total, Conns: list})
+}
+
+func (a *Agent) ackBatch(batchID string) {
+	b := a.spool.Ack(batchID)
+	a.sentMu.Lock()
+	delete(a.sent, batchID)
+	a.sentMu.Unlock()
+	if b == nil {
+		return
+	}
+	reported := map[string]int64{}
+	for _, it := range b.Items {
+		if it.Kind == agentproto.ItemIdentity && it.Up+it.Down > 0 {
+			reported[it.ID] += it.Up + it.Down
+		}
+	}
+	if len(reported) > 0 {
+		a.lim.ReportedBytes(reported)
+	}
 }
 
 // collect gathers counter deltas into the spool.
@@ -452,7 +474,6 @@ func (a *Agent) collect(ctx context.Context) {
 	a.pendMu.Lock()
 	defer a.pendMu.Unlock()
 	users, inbounds, outbounds := a.xr.TakeStats()
-	a.lim.Reported() // the budgets the panel sends next include this traffic
 	for ident, c := range users {
 		kind := agentproto.ItemIdentity
 		if strings.HasPrefix(ident, "l.") {

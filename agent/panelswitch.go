@@ -29,9 +29,9 @@ var errKicked = errors.New("reconnecting to apply a new panel address")
 // panelTrial is the configuration before a switch, restored when the new
 // address does not work.
 type panelTrial struct {
-	panel, ws, poll string
-	fallbacks       []string
-	until           time.Time
+	panel, ws, poll, pin string
+	fallbacks            []string
+	until                time.Time
 }
 
 // baseOfLocked is the current configured panel base URL (cfgMu held).
@@ -91,7 +91,10 @@ func (c *Conn) afterFailure() {
 	if t := c.trial; t != nil {
 		if time.Now().After(t.until) {
 			slog.Warn("the new panel address did not work; switching back", "panel", t.panel)
-			c.cfg.PanelURL, c.cfg.WSURL, c.cfg.PollURL, c.cfg.FallbackPanelURLs = t.panel, t.ws, t.poll, t.fallbacks
+			c.cfg.PanelURL, c.cfg.WSURL, c.cfg.PollURL, c.cfg.PanelPin, c.cfg.FallbackPanelURLs = t.panel, t.ws, t.poll, t.pin, t.fallbacks
+			if hc, err := buildPanelClient(c.cfg); err == nil {
+				c.setHTTPClientLocked(hc)
+			}
 			if err := c.cfg.Save(""); err != nil {
 				slog.Error("restoring the panel address failed", "err", err)
 			}
@@ -112,8 +115,24 @@ func (c *Conn) afterFailure() {
 }
 
 // probePanel checks with this agent's credential that base reaches the
-// panel (and that the certificate is accepted).
-func (c *Conn) probePanel(ctx context.Context, base string) error {
+// panel and that the certificate satisfies candidatePin (system CA roots
+// when candidatePin == "", or PinVerifier(candidatePin) when set).
+func (c *Conn) probePanel(ctx context.Context, base string, pin ...string) error {
+	var candidatePin string
+	if len(pin) > 0 {
+		candidatePin = strings.TrimSpace(pin[0])
+	}
+	c.cfgMu.Lock()
+	probeCfg := *c.cfg
+	c.cfgMu.Unlock()
+	probeCfg.PanelPin = candidatePin
+	hc, err := buildPanelClient(&probeCfg)
+	if err != nil {
+		return err
+	}
+	// the credential goes to this exact address only: a redirect (for
+	// example from https to http on the same host) is not followed
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/agent/v1/ping", nil)
@@ -121,10 +140,6 @@ func (c *Conn) probePanel(ctx context.Context, base string) error {
 		return err
 	}
 	req.Header.Set("Authorization", c.authHeader())
-	// the credential goes to this exact address only: a redirect (for
-	// example from https to http on the same host) is not followed
-	hc := *c.httpc
-	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := hc.Do(req)
 	if err != nil {
 		return err
@@ -137,25 +152,32 @@ func (c *Conn) probePanel(ctx context.Context, base string) error {
 }
 
 // SwitchPanel moves the agent to another panel address (see TaskPanelSwitch).
-func (c *Conn) SwitchPanel(ctx context.Context, base string) (map[string]any, error) {
+// An optional candidate TLS public-key pin overrides the old pin ("" uses
+// standard CA verification).
+func (c *Conn) SwitchPanel(ctx context.Context, base string, pin ...string) (map[string]any, error) {
 	base = strings.TrimSuffix(strings.TrimSpace(base), "/")
 	if err := ValidPanelURL(base); err != nil {
 		return nil, err
 	}
+	var candidatePin string
+	if len(pin) > 0 {
+		candidatePin = strings.TrimSpace(pin[0])
+	}
 	c.cfgMu.Lock()
 	old := c.baseOfLocked()
+	oldPin := strings.TrimSpace(c.cfg.PanelPin)
 	c.cfgMu.Unlock()
-	if old == base {
+	if old == base && oldPin == candidatePin {
 		return map[string]any{"panel_url": base, "changed": false}, nil
 	}
 	if err := allowedDowngrade(old, base); err != nil {
 		return nil, err
 	}
-	if err := c.probePanel(ctx, base); err != nil {
+	if err := c.probePanel(ctx, base, candidatePin); err != nil {
 		return nil, fmt.Errorf("%s does not reach the panel from this server: %w", base, err)
 	}
 	c.cfgMu.Lock()
-	t := &panelTrial{panel: c.cfg.PanelURL, ws: c.cfg.WSURL, poll: c.cfg.PollURL,
+	t := &panelTrial{panel: c.cfg.PanelURL, ws: c.cfg.WSURL, poll: c.cfg.PollURL, pin: c.cfg.PanelPin,
 		fallbacks: append([]string(nil), c.cfg.FallbackPanelURLs...), until: time.Now().Add(trialWindow)}
 	fb := []string{old}
 	for _, f := range c.cfg.FallbackPanelURLs {
@@ -165,12 +187,20 @@ func (c *Conn) SwitchPanel(ctx context.Context, base string) (map[string]any, er
 	}
 	c.cfg.PanelURL = base
 	c.cfg.WSURL, c.cfg.PollURL = panelEndpoints(base)
+	c.cfg.PanelPin = candidatePin
 	c.cfg.FallbackPanelURLs = fb
-	if err := c.cfg.Save(""); err != nil {
-		c.cfg.PanelURL, c.cfg.WSURL, c.cfg.PollURL, c.cfg.FallbackPanelURLs = t.panel, t.ws, t.poll, t.fallbacks
+	newClient, err := buildPanelClient(c.cfg)
+	if err != nil {
+		c.cfg.PanelURL, c.cfg.WSURL, c.cfg.PollURL, c.cfg.PanelPin, c.cfg.FallbackPanelURLs = t.panel, t.ws, t.poll, t.pin, t.fallbacks
 		c.cfgMu.Unlock()
 		return nil, err
 	}
+	if err := c.cfg.Save(""); err != nil {
+		c.cfg.PanelURL, c.cfg.WSURL, c.cfg.PollURL, c.cfg.PanelPin, c.cfg.FallbackPanelURLs = t.panel, t.ws, t.poll, t.pin, t.fallbacks
+		c.cfgMu.Unlock()
+		return nil, err
+	}
+	c.setHTTPClientLocked(newClient)
 	c.trial, c.active, c.fails = t, 0, 0
 	c.cfgMu.Unlock()
 	slog.Info("switching panel address", "from", old, "to", base)

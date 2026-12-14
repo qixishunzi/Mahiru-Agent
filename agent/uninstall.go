@@ -33,18 +33,9 @@ func (t *TaskRunner) uninstall(ctx context.Context, progress func(int, string)) 
 	if !safeDir(data) {
 		return nil, fmt.Errorf("refusing to remove data directory %q", data)
 	}
-	f, err := os.CreateTemp("", "mahiru-uninstall-*.sh")
-	if err != nil {
-		return nil, err
-	}
 	script := uninstallScript(self, t.A.cfg.path, data)
-	if _, err := f.WriteString(script); err != nil {
-		f.Close()
-		os.Remove(f.Name())
-		return nil, err
-	}
-	f.Close()
-	if err := os.Chmod(f.Name(), 0o700); err != nil {
+	scriptPath, err := writeUninstallScript(script)
+	if err != nil {
 		return nil, err
 	}
 	progress(50, "uninstalling")
@@ -53,17 +44,64 @@ func (t *TaskRunner) uninstall(ctx context.Context, progress func(int, string)) 
 	case have2("systemd-run"):
 		// a transient unit: outside the agent service, so stopping that does not stop it
 		cmd = exec.Command("systemd-run", "--no-block", "--collect", "--quiet",
-			"--unit", "mahiru-agent-uninstall-"+strconv.FormatInt(time.Now().Unix(), 10), "/bin/sh", f.Name())
+			"--unit", "mahiru-agent-uninstall-"+strconv.FormatInt(time.Now().Unix(), 10), "/bin/sh", scriptPath)
 	case have2("setsid"):
-		cmd = exec.Command("setsid", "-f", "/bin/sh", f.Name())
+		cmd = exec.Command("setsid", "-f", "/bin/sh", scriptPath)
 	default:
-		cmd = exec.Command("/bin/sh", "-c", `nohup /bin/sh "$0" >/dev/null 2>&1 &`, f.Name())
+		cmd = exec.Command("/bin/sh", "-c", `nohup /bin/sh "$0" >/dev/null 2>&1 &`, scriptPath)
 	}
 	if out, err := cmd.CombinedOutput(); err != nil {
-		os.Remove(f.Name())
+		os.Remove(scriptPath)
 		return nil, fmt.Errorf("start uninstall: %v %s", err, strings.TrimSpace(string(out)))
 	}
 	return map[string]any{"uninstalling": true}, nil
+}
+
+// uninstallTempDirs lists shared tmpfs directories visible to PID 1 even when
+// mahiru-agent.service runs with PrivateTmp=true (which isolates /tmp and /var/tmp).
+func uninstallTempDirs() []string {
+	if runtime.GOOS == "linux" {
+		return []string{"/run", "/dev/shm", os.TempDir()}
+	}
+	return []string{os.TempDir()}
+}
+
+// writeUninstallScript writes the detached uninstall script into the first
+// writable directory in dirs (defaulting to uninstallTempDirs).
+func writeUninstallScript(script string, dirs ...string) (string, error) {
+	if len(dirs) == 0 {
+		dirs = uninstallTempDirs()
+	}
+	var lastErr error
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		f, err := os.CreateTemp(dir, "mahiru-uninstall-*.sh")
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		name := f.Name()
+		if _, err := f.WriteString(script); err != nil {
+			f.Close()
+			os.Remove(name)
+			return "", err
+		}
+		if err := f.Close(); err != nil {
+			os.Remove(name)
+			return "", err
+		}
+		if err := os.Chmod(name, 0o700); err != nil {
+			os.Remove(name)
+			return "", err
+		}
+		return name, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no writable directory for uninstall script")
+	}
+	return "", lastErr
 }
 
 // safeDir accepts a data directory that can be removed: absolute (Linux
@@ -105,7 +143,7 @@ if command -v nft >/dev/null 2>&1; then
   nft delete table ip mahiru_fwd >/dev/null 2>&1
   nft delete table ip6 mahiru_fwd >/dev/null 2>&1
 fi
-for i in $(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep '^mh'); do ip link del dev "$i" >/dev/null 2>&1; done
+for i in $(ip -o link show 2>/dev/null | awk -F': ' '{split($2,a,"@"); print a[1]}' | grep '^mh'); do ip link del dev "$i" >/dev/null 2>&1; done
 rm -f /etc/nginx/conf.d/mahiru-*.conf /etc/nginx/mahiru-stream.d/mahiru-*.conf
 if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then nginx -s reload >/dev/null 2>&1; fi
 rm -f "$BIN" "$BIN.previous" "$BIN.old" "$BIN.new" /usr/local/bin/mahiru-node

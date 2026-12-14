@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/qixishunzi/Mahiru-Agent/agentproto"
@@ -26,6 +27,7 @@ import (
 type LinuxSystem struct {
 	NginxHTTPDir   string
 	NginxStreamDir string
+	mu             sync.Mutex
 	lastNginx      map[string]string
 }
 
@@ -57,6 +59,9 @@ func (s *LinuxSystem) ApplyPortHops(hops []agentproto.PortHop) error {
 			run("nft", nil, "delete", "table", "inet", "mahiru_hop")
 		}
 		return nil
+	}
+	if err := validatePortHops(hops); err != nil {
+		return err
 	}
 	if !have("nft") {
 		return errors.New("nftables (nft) is required for port hopping")
@@ -90,99 +95,56 @@ func (s *LinuxSystem) ApplyNftForward(rules []agentproto.ForwardRule) error {
 		}
 		return nil
 	}
+	ip4Script, ip6Script, err := buildNftForwardScripts(rules)
+	if err != nil {
+		return err
+	}
 	if !have("nft") {
 		return errors.New("nftables (nft) is not installed")
 	}
 	os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1"), 0o644)
 	os.WriteFile("/proc/sys/net/ipv6/conf/all/forwarding", []byte("1"), 0o644)
-	gen := func(family string) (string, bool) {
-		var pre, post strings.Builder
-		any := false
-		for _, r := range rules {
-			_, ps, err := net.SplitHostPort(r.Listen)
-			if err != nil {
-				continue
-			}
-			var ips []string
-			port := ""
-			for _, t := range r.Targets {
-				h, p, err := net.SplitHostPort(t.Address)
-				if err != nil {
-					continue
-				}
-				addrs, err := net.LookupIP(h)
-				if err != nil || len(addrs) == 0 {
-					continue
-				}
-				for _, a := range addrs {
-					if (family == "ip") == (a.To4() != nil) {
-						ips = append(ips, a.String())
-						break
-					}
-				}
-				port = p
-			}
-			if len(ips) == 0 {
-				continue
-			}
-			any = true
-			for _, proto := range protosOf(r.Protocol) {
-				dst := ips[0]
-				if len(ips) > 1 {
-					var m []string
-					for i, ip := range ips {
-						m = append(m, strconv.Itoa(i)+" : "+ip)
-					}
-					dst = fmt.Sprintf("numgen inc mod %d map { %s }", len(ips), strings.Join(m, ", "))
-				}
-				if family == "ip6" && len(ips) == 1 {
-					dst = "[" + dst + "]"
-				}
-				fmt.Fprintf(&pre, "  %s dport %s dnat to %s:%s\n", proto, ps, dst, port)
-				for _, ip := range ips {
-					fmt.Fprintf(&post, "  %s daddr %s %s dport %s masquerade\n", family, ip, proto, port)
-				}
-			}
-		}
-		return fmt.Sprintf("table %[1]s mahiru_fwd\ndelete table %[1]s mahiru_fwd\ntable %[1]s mahiru_fwd {\n chain prerouting {\n  type nat hook prerouting priority dstnat; policy accept;\n%[2]s }\n chain postrouting {\n  type nat hook postrouting priority srcnat; policy accept;\n%[3]s }\n}\n", family, pre.String(), post.String()), any
-	}
-	for _, fam := range []string{"ip", "ip6"} {
-		script, any := gen(fam)
-		if !any {
-			run("nft", nil, "delete", "table", fam, "mahiru_fwd")
+	for _, f := range []struct {
+		family string
+		script string
+	}{
+		{"ip", ip4Script},
+		{"ip6", ip6Script},
+	} {
+		if f.script == "" {
+			run("nft", nil, "delete", "table", f.family, "mahiru_fwd")
 			continue
 		}
-		if _, err := run("nft", []byte(script), "-f", "-"); err != nil {
+		if _, err := run("nft", []byte(f.script), "-f", "-"); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func protosOf(p string) []string {
-	switch p {
-	case "udp":
-		return []string{"udp"}
-	case "both":
-		return []string{"tcp", "udp"}
-	}
-	return []string{"tcp"}
-}
-
 // ApplyWireGuard reconciles interfaces named mh*.
 func (s *LinuxSystem) ApplyWireGuard(ifs []agentproto.WGInterface) error {
-	want := map[string]agentproto.WGInterface{}
-	for _, i := range ifs {
-		if !strings.HasPrefix(i.Name, "mh") {
-			return fmt.Errorf("interface %s: managed WireGuard interfaces must be named mh*", i.Name)
-		}
-		want[i.Name] = i
+	plans, err := planWireGuardInterfaces(ifs)
+	if err != nil {
+		return err
+	}
+	want := make(map[string]wgPlan, len(plans))
+	for _, p := range plans {
+		want[p.iface.Name] = p
 	}
 	existing := map[string]bool{}
+	if have("ip") {
+		if out, err := run("ip", nil, "-o", "link", "show"); err == nil {
+			for _, name := range parseManagedLinks(out) {
+				existing[name] = true
+			}
+		}
+	}
 	if links, err := net.Interfaces(); err == nil {
 		for _, l := range links {
-			if strings.HasPrefix(l.Name, "mh") {
-				existing[l.Name] = true
+			name, _, _ := strings.Cut(l.Name, "@")
+			if strings.HasPrefix(name, "mh") && reManagedWGIface.MatchString(name) {
+				existing[name] = true
 			}
 		}
 	}
@@ -213,7 +175,8 @@ func (s *LinuxSystem) ApplyWireGuard(ifs []agentproto.WGInterface) error {
 	}
 	sort.Strings(names)
 	for _, n := range names {
-		w := want[n]
+		plan := want[n]
+		w := plan.iface
 		if !existing[n] {
 			if _, err := run("ip", nil, "link", "add", "dev", n, "type", "wireguard"); err != nil {
 				return err
@@ -248,6 +211,14 @@ func (s *LinuxSystem) ApplyWireGuard(ifs []agentproto.WGInterface) error {
 		if err != nil {
 			return err
 		}
+		// Flush previous routes on dev n before re-adding addresses and current
+		// peer AllowedIPs so removed CIDRs do not linger in the routing table.
+		run("ip", nil, "route", "flush", "dev", n)
+		run("ip", nil, "-6", "route", "flush", "dev", n)
+		if plan.tableArg != "" {
+			run("ip", nil, "route", "flush", "dev", n, "table", plan.tableArg)
+			run("ip", nil, "-6", "route", "flush", "dev", n, "table", plan.tableArg)
+		}
 		run("ip", nil, "address", "flush", "dev", n)
 		for _, a := range w.Addresses {
 			if _, err := run("ip", nil, "address", "add", a, "dev", n); err != nil {
@@ -260,13 +231,17 @@ func (s *LinuxSystem) ApplyWireGuard(ifs []agentproto.WGInterface) error {
 		if _, err := run("ip", nil, "link", "set", "up", "dev", n); err != nil {
 			return err
 		}
-		if w.Table != "off" {
-			for _, p := range w.Peers {
-				for _, cidr := range p.AllowedIPs {
-					if cidr == "0.0.0.0/0" || cidr == "::/0" {
-						continue // never hijack the default route
-					}
-					run("ip", nil, "route", "replace", cidr, "dev", n)
+		if plan.manageRoutes {
+			for _, pfx := range plan.routes {
+				args := []string{"route", "replace", pfx.String(), "dev", n}
+				if pfx.Addr().Is6() {
+					args = append([]string{"-6"}, args...)
+				}
+				if plan.tableArg != "" {
+					args = append(args, "table", plan.tableArg)
+				}
+				if _, err := run("ip", nil, args...); err != nil {
+					return err
 				}
 			}
 		}
@@ -277,6 +252,8 @@ func (s *LinuxSystem) ApplyWireGuard(ifs []agentproto.WGInterface) error {
 // ApplyNginx writes Mahiru-owned nginx files, tests and reloads; on failure
 // the previous files are restored.
 func (s *LinuxSystem) ApplyNginx(cfg *agentproto.NginxConfig, certDir string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var files []agentproto.ManagedFile
 	if cfg != nil {
 		files = cfg.Files

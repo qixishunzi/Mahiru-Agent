@@ -125,3 +125,25 @@ func TestLeastConn(t *testing.T) {
 		t.Fatal("least conn wrong")
 	}
 }
+
+func TestNegativeScoreHysteresis(t *testing.T) {
+	// High weights make Score cost negative (e.g. 20 - 10*10 = -80).
+	ts := targets(10, 10)
+	cfg := HealthConfig{}
+	ts[0].Report(true, 20*time.Millisecond, cfg) // cost = -80
+	ts[1].Report(true, 18*time.Millisecond, cfg) // cost = -82
+	b := New(Score, ts, 20)
+	if got := b.Pick("x").Addr; got != "b:1" {
+		t.Fatalf("expected b:1 first, got %s", got)
+	}
+	// Tiny improvement on a:1 (17ms => cost -83 vs b:1 -82, within 20% margin 16.4) must NOT flap.
+	ts[0].latency.Store(17)
+	if got := b.Pick("x").Addr; got != "b:1" {
+		t.Fatalf("negative score inverted hysteresis and flapped to %s", got)
+	}
+	// Large improvement via higher weight on a:1 (cost -183 < -82 - 16.4) switches cleanly.
+	ts[0].Weight = 20
+	if got := b.Pick("x").Addr; got != "a:1" {
+		t.Fatalf("expected switch to a:1 when clearly better, got %s", got)
+	}
+}

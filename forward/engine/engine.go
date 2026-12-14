@@ -24,8 +24,10 @@ import (
 
 // Engine runs forward rules.
 type Engine struct {
-	mu    sync.Mutex
-	rules map[string]*rule
+	mu        sync.Mutex
+	rules     map[string]*rule
+	draining  map[*rule]struct{}
+	harvested map[string]agentproto.TrafficItem
 	// OnHealth receives probe results (for reporting to the panel).
 	OnHealth func([]agentproto.HealthResult)
 	// Dial is overridable for tests.
@@ -35,7 +37,7 @@ type Engine struct {
 // New creates an engine.
 func New() *Engine {
 	d := &net.Dialer{KeepAlive: 30 * time.Second}
-	return &Engine{rules: map[string]*rule{}, Dial: d.DialContext}
+	return &Engine{rules: map[string]*rule{}, draining: map[*rule]struct{}{}, harvested: map[string]agentproto.TrafficItem{}, Dial: d.DialContext}
 }
 
 type rule struct {
@@ -172,6 +174,7 @@ func (e *Engine) Apply(rules []agentproto.ForwardRule) error {
 			continue
 		}
 		cur.stopListening()
+		e.harvestRuleLocked(cur)
 		delete(e.rules, id)
 		stopped = append(stopped, cur)
 	}
@@ -182,6 +185,7 @@ func (e *Engine) Apply(rules []agentproto.ForwardRule) error {
 			// rollback: stop what we started, restart what we stopped
 			for _, s := range started {
 				s.stopListening()
+				e.harvestRuleLocked(s)
 				delete(e.rules, s.spec.ID)
 			}
 			for _, s := range stopped {
@@ -190,15 +194,18 @@ func (e *Engine) Apply(rules []agentproto.ForwardRule) error {
 				} else {
 					slog.Error("forward rollback failed", "rule", s.spec.ID, "err", err2)
 				}
+				e.draining[s] = struct{}{}
+				go e.drainAndHarvest(s, drainTimeout(s.spec))
 			}
 			return fmt.Errorf("rule %s: %w", spec.ID, err)
 		}
 		e.rules[spec.ID] = r
 		started = append(started, r)
 	}
-	// stopped rules: let existing connections drain in the background
+	// stopped rules: let existing connections drain in the background without losing counters
 	for _, s := range stopped {
-		go s.drain(drainTimeout(s.spec))
+		e.draining[s] = struct{}{}
+		go e.drainAndHarvest(s, drainTimeout(s.spec))
 	}
 	return nil
 }
@@ -303,13 +310,42 @@ func (r *rule) drain(timeout time.Duration) {
 	}
 }
 
-// Close stops every rule immediately.
+func (e *Engine) harvestRuleLocked(r *rule) {
+	up, down, nc := r.up.Swap(0), r.down.Swap(0), r.newConns.Swap(0)
+	if up == 0 && down == 0 && nc == 0 {
+		return
+	}
+	if e.harvested == nil {
+		e.harvested = map[string]agentproto.TrafficItem{}
+	}
+	it := e.harvested[r.spec.ID]
+	it.Kind = agentproto.ItemForward
+	it.ID = r.spec.ID
+	it.Up += up
+	it.Down += down
+	it.Conns += nc
+	e.harvested[r.spec.ID] = it
+}
+
+func (e *Engine) drainAndHarvest(r *rule, timeout time.Duration) {
+	r.drain(timeout)
+	e.mu.Lock()
+	e.harvestRuleLocked(r)
+	delete(e.draining, r)
+	e.mu.Unlock()
+}
+
+// Close stops every rule immediately after harvesting counters.
 func (e *Engine) Close() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for id, r := range e.rules {
 		r.stopListening()
+		e.harvestRuleLocked(r)
 		delete(e.rules, id)
+	}
+	for r := range e.draining {
+		e.harvestRuleLocked(r)
 	}
 }
 
@@ -396,7 +432,9 @@ func (e *Engine) Collect() []agentproto.TrafficItem {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := time.Now()
-	var out []agentproto.TrafficItem
+	for r := range e.draining {
+		e.harvestRuleLocked(r)
+	}
 	for _, r := range e.rules {
 		up, down, nc := r.up.Swap(0), r.down.Swap(0), r.newConns.Swap(0)
 		if el := now.Sub(r.lastAt).Seconds(); el > 0 {
@@ -407,7 +445,24 @@ func (e *Engine) Collect() []agentproto.TrafficItem {
 		if up == 0 && down == 0 && nc == 0 {
 			continue
 		}
-		out = append(out, agentproto.TrafficItem{Kind: agentproto.ItemForward, ID: r.spec.ID, Up: up, Down: down, Conns: nc})
+		if e.harvested == nil {
+			e.harvested = map[string]agentproto.TrafficItem{}
+		}
+		it := e.harvested[r.spec.ID]
+		it.Kind = agentproto.ItemForward
+		it.ID = r.spec.ID
+		it.Up += up
+		it.Down += down
+		it.Conns += nc
+		e.harvested[r.spec.ID] = it
 	}
+	if len(e.harvested) == 0 {
+		return nil
+	}
+	out := make([]agentproto.TrafficItem, 0, len(e.harvested))
+	for _, it := range e.harvested {
+		out = append(out, it)
+	}
+	e.harvested = map[string]agentproto.TrafficItem{}
 	return out
 }

@@ -98,6 +98,7 @@ func (l *Limiter) AutoTick() {
 			l.setUserRates(uid)
 		}
 	}
+	defer l.sweepIdleLocked(now)
 	if first || elapsed <= 0 {
 		return
 	}

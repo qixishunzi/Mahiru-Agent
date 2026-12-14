@@ -15,6 +15,14 @@ func TestGeoNeeds(t *testing.T) {
 	if got := geoNeeds(cfg); len(got) != 2 {
 		t.Fatalf("got %v", got)
 	}
+	neg := []byte(`{"routing":{"rules":[{"domain":["!geosite:cn"],"ip":["!geoip:cn"]}]}}`)
+	if got := geoNeeds(neg); len(got) != 2 || got[0] != "geoip.dat" || got[1] != "geosite.dat" {
+		t.Fatalf("negated geo rules missed: %v", got)
+	}
+	hosts := []byte(`{"dns":{"hosts":{"geosite:category-ads-all":"127.0.0.1"}}}`)
+	if got := geoNeeds(hosts); len(got) != 1 || got[0] != "geosite.dat" {
+		t.Fatalf("dns.hosts geosite key missed: %v", got)
+	}
 	if got := geoNeeds([]byte(`{"routing":{"rules":[{"domain":["full:a.com"]}]}}`)); len(got) != 0 {
 		t.Fatalf("got %v", got)
 	}

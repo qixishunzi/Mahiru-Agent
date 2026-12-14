@@ -27,6 +27,7 @@ import (
 	"github.com/qixishunzi/Mahiru-Agent/agentproto"
 
 	"github.com/xtls/xray-core/app/dispatcher"
+	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"golang.org/x/time/rate"
 )
@@ -48,6 +49,13 @@ var (
 // DeviceGrace keeps a device slot reserved after its last connection closes,
 // so a client reconnecting from the same IP is not raced by another device.
 const DeviceGrace = 60 * time.Second
+
+// Synthetic identities injected into rendered Xray configs when every real user
+// on an inbound is blocked; Admit always rejects them.
+const (
+	BlockedDummyIdentity = "u.__mahiru_blocked__"
+	BlockedDummyPrefix   = "__mahiru_blocked_"
+)
 
 type bucket struct{ lim atomic.Pointer[rate.Limiter] }
 
@@ -108,13 +116,18 @@ type clusterEntry struct {
 	expires time.Time
 }
 
-type nodeState struct{ up, down bucket }
+type nodeState struct {
+	up, down bucket
+	conns    int
+	lastSeen time.Time
+}
 
 // budget is the traffic an identity may still use on this server (bytes),
 // counted live by its connections.
 type budget struct {
 	left       atomic.Int64
-	unreported atomic.Int64 // counted since the last traffic report
+	unreported atomic.Int64 // counted since the last acknowledged traffic report
+	unlimited  atomic.Bool  // true once budget enforcement is lifted
 	gone       bool         // no longer listed by the panel (SetBudgets only)
 }
 
@@ -173,12 +186,24 @@ func (l *Limiter) TakeIPs() []IPTraffic {
 	return out
 }
 
+// ConnRoute is an immutable, race-free snapshot of a connection's route and
+// resolved/sniffed destination.
+type ConnRoute struct {
+	InboundTag  string
+	OutboundTag string
+	Host        string
+	Port        int
+	Network     string
+	Protocol    string
+	RuleTag     string
+}
+
 // Live is one open, monitored connection.
 type Live struct {
 	ID       uint64
-	Ctx      context.Context
 	Identity string
 	IP       string
+	Route    ConnRoute
 	Start    time.Time
 	Up, Down int64
 }
@@ -188,15 +213,22 @@ type Live struct {
 func (l *Limiter) Live(fn func(Live)) {
 	l.live.Range(func(k, _ any) bool {
 		c := k.(*conn)
-		fn(Live{ID: c.id, Ctx: c.ctx, Identity: c.identity, IP: c.ip, Start: c.start, Up: c.up.Load(), Down: c.down.Load()})
+		fn(Live{ID: c.id, Identity: c.identity, IP: c.ip, Route: c.routeSnapshot(), Start: c.start, Up: c.up.Load(), Down: c.down.Load()})
 		return true
 	})
+}
+
+// Active returns a snapshot of all open monitored connections.
+func (l *Limiter) Active() []Live {
+	var out []Live
+	l.Live(func(c Live) { out = append(out, c) })
+	return out
 }
 
 // Recorder receives every finished user connection while traffic monitoring
 // is on (trafficmon.Recorder).
 type Recorder interface {
-	Record(ctx context.Context, identity string, up, down int64)
+	RecordRoute(identity, host string, port int, network, protocol string, up, down int64)
 }
 
 // SetRecorder turns traffic monitoring on (r != nil) or off. Connections
@@ -252,19 +284,42 @@ func (l *Limiter) SetBlocked(identities map[string]bool) {
 	l.blocked.Store(&cp)
 }
 
-func (l *Limiter) isBlocked(identity string) bool { return (*l.blocked.Load())[identity] }
+func (l *Limiter) isBlocked(identity string) bool {
+	if identity == BlockedDummyIdentity || strings.HasPrefix(identity, BlockedDummyPrefix) {
+		return true
+	}
+	return (*l.blocked.Load())[identity]
+}
+
+// IsBlocked reports whether identity is blocked (including synthetic locked dummy identities).
+func (l *Limiter) IsBlocked(identity string) bool { return l.isBlocked(identity) }
 
 // SetBudgets installs the traffic each identity may still use (bytes; a
-// negative value or a missing identity is unlimited), as computed by the
-// panel from the traffic it has been told about. What connections counted
-// after the last report is not in the panel's figure yet and is taken off.
+// negative value is unlimited, and nil disables budget enforcement), as
+// computed by the panel from the traffic it has been told about. What
+// connections counted after the last acknowledged report is not in the
+// panel's figure yet and is taken off.
 func (l *Limiter) SetBudgets(bytes map[string]int64) {
 	l.budMu.Lock()
 	defer l.budMu.Unlock()
 	old := l.budgets.Load()
+	if bytes == nil {
+		if old != nil {
+			for _, b := range *old {
+				b.unlimited.Store(true)
+			}
+		}
+		l.budgets.Store(nil)
+		return
+	}
 	next := make(map[string]*budget, len(bytes))
 	for id, v := range bytes {
 		if v < 0 {
+			if old != nil {
+				if ob := (*old)[id]; ob != nil {
+					ob.unlimited.Store(true)
+				}
+			}
 			continue
 		}
 		b := &budget{}
@@ -273,18 +328,24 @@ func (l *Limiter) SetBudgets(bytes map[string]int64) {
 				b = ob // live connections keep counting on it
 			}
 		}
-		b.left.Store(v - b.unreported.Load())
+		b.unlimited.Store(false)
+		if v == 0 {
+			b.left.Store(0)
+		} else {
+			b.left.Store(v - b.unreported.Load())
+		}
 		b.gone = false
 		next[id] = b
 	}
-	// an identity that had a budget and is no longer listed (traffic used
-	// up, plan ended) stays at zero until the core configuration drops it;
-	// it is forgotten at the update after that
+	// an identity that had a budget and is no longer listed at all (traffic
+	// used up, plan ended) stays at zero until the core configuration drops
+	// it; it is forgotten at the update after that
 	if old != nil {
 		for id, b := range *old {
-			if _, ok := next[id]; ok || b.gone {
+			if _, listed := bytes[id]; listed || b.gone {
 				continue
 			}
+			b.unlimited.Store(false)
 			b.left.Store(0)
 			b.gone = true
 			next[id] = b
@@ -293,12 +354,40 @@ func (l *Limiter) SetBudgets(bytes map[string]int64) {
 	l.budgets.Store(&next)
 }
 
-// Reported tells the budgets that the traffic counted so far has been
-// reported to the panel (its next budgets include it).
+// Reported tells the budgets that all traffic counted so far has been
+// acknowledged by the panel (its next budgets include it).
 func (l *Limiter) Reported() {
 	if m := l.budgets.Load(); m != nil {
 		for _, b := range *m {
 			b.unreported.Store(0)
+		}
+	}
+}
+
+// ReportedBytes credits acknowledged traffic bytes per identity so their
+// unreported counters drop only by what the panel has actually received.
+func (l *Limiter) ReportedBytes(bytes map[string]int64) {
+	m := l.budgets.Load()
+	if m == nil {
+		return
+	}
+	for id, n := range bytes {
+		if n <= 0 {
+			continue
+		}
+		b := (*m)[id]
+		if b == nil {
+			continue
+		}
+		for {
+			cur := b.unreported.Load()
+			next := cur - n
+			if next < 0 {
+				next = 0
+			}
+			if b.unreported.CompareAndSwap(cur, next) {
+				break
+			}
 		}
 	}
 }
@@ -312,7 +401,7 @@ func (l *Limiter) budgetOf(identity string) *budget {
 
 // spend takes n bytes from a budget; false once it is used up.
 func (b *budget) spend(n int32) bool {
-	if b == nil {
+	if b == nil || b.unlimited.Load() {
 		return true
 	}
 	b.unreported.Add(int64(n))
@@ -339,13 +428,16 @@ func (l *Limiter) Admit(ctx context.Context, in *session.Inbound) (dispatcher.Sh
 		return nil, ErrBlocked
 	}
 	bud := l.budgetOf(identity)
-	if bud != nil && bud.left.Load() <= 0 {
+	if bud != nil && !bud.unlimited.Load() && bud.left.Load() <= 0 {
 		return nil, ErrBlocked // traffic used up
 	}
+	initRoute := initialRoute(ctx, in)
 	uid, nid, ok := ParseIdentity(identity)
 	if !ok {
 		// internal link / probe identities: only the kill switch applies
-		return &conn{l: l, ctx: ctx, identity: identity}, nil
+		c := &conn{l: l, identity: identity}
+		c.route.Store(initRoute)
+		return c, nil
 	}
 	ip := ""
 	if in.Source.IsValid() {
@@ -366,6 +458,12 @@ func (l *Limiter) Admit(ctx context.Context, in *session.Inbound) (dispatcher.Sh
 		l.setUserRate(key)
 	}
 	now := l.now()
+	// Always prune expired device slots before checking known devices or enforcing MaxIPs.
+	for addr, d := range st.devices {
+		if d.conns <= 0 && now.Sub(d.lastSeen) > DeviceGrace {
+			delete(st.devices, addr)
+		}
+	}
 	// the other servers count too (a per-node override is that node's own)
 	var ce *clusterEntry
 	if key == uid {
@@ -379,23 +477,22 @@ func (l *Limiter) Admit(ctx context.Context, in *session.Inbound) (dispatcher.Sh
 		return nil, ErrTooManyConns
 	}
 	if lim.MaxIPs > 0 && ip != "" {
-		if _, known := st.devices[ip]; !known && !(ce != nil && ce.remote[ip]) {
-			active := 0
-			for addr, d := range st.devices {
-				if d.conns == 0 && now.Sub(d.lastSeen) > DeviceGrace {
-					delete(st.devices, addr)
-					continue
-				}
-				active++
-			}
-			if ce != nil {
-				for addr := range ce.remote {
-					if _, here := st.devices[addr]; !here {
-						active++
-					}
+		active := len(st.devices)
+		if ce != nil {
+			for addr := range ce.remote {
+				if _, here := st.devices[addr]; !here {
+					active++
 				}
 			}
-			if active >= lim.MaxIPs {
+		}
+		_, here := st.devices[ip]
+		onRemote := ce != nil && ce.remote[ip]
+		if !here {
+			need := active + 1
+			if onRemote {
+				need = active
+			}
+			if need > lim.MaxIPs {
 				return nil, ErrTooManyDevices
 			}
 		}
@@ -408,6 +505,8 @@ func (l *Limiter) Admit(ctx context.Context, in *session.Inbound) (dispatcher.Sh
 		ns.down.set(nl.DownBps)
 		l.nstate[nid] = ns
 	}
+	ns.conns++
+	ns.lastSeen = now
 	st.conns++
 	if st.nodeConns == nil {
 		st.nodeConns = map[string]int{}
@@ -439,7 +538,26 @@ func (l *Limiter) Admit(ctx context.Context, in *session.Inbound) (dispatcher.Sh
 		ipc.refs++
 	}
 	l.seq++
-	c := &conn{l: l, ctx: ctx, identity: identity, nid: nid, user: st, node: ns, ip: ip, ipc: ipc, rec: rec, budget: bud, seq: l.seq}
+	sCtx, sCancel := context.WithCancel(context.Background())
+	var stopAfter func() bool
+	if ctx != nil && !session.TimeoutOnlyFromContext(ctx) {
+		stopAfter = context.AfterFunc(ctx, sCancel)
+	}
+	c := &conn{
+		l:         l,
+		sctx:      sCtx,
+		sCancel:   sCancel,
+		stopAfter: stopAfter,
+		identity:  identity,
+		nid:       nid,
+		user:      st,
+		node:      ns,
+		ip:        ip,
+		ipc:       ipc,
+		rec:       rec,
+		seq:       l.seq,
+	}
+	c.route.Store(initRoute)
 	st.open[c] = struct{}{}
 	if rec != nil {
 		c.id, c.start = l.liveSeq.Add(1), now
@@ -448,24 +566,80 @@ func (l *Limiter) Admit(ctx context.Context, in *session.Inbound) (dispatcher.Sh
 	return c, nil
 }
 
+func initialRoute(ctx context.Context, in *session.Inbound) *ConnRoute {
+	rt := &ConnRoute{}
+	if in != nil {
+		rt.InboundTag = in.Tag
+	}
+	if ctx != nil {
+		if obs := session.OutboundsFromContext(ctx); len(obs) > 0 {
+			ob := obs[len(obs)-1]
+			rt.OutboundTag = ob.Tag
+			d := ob.OriginalTarget
+			if !d.IsValid() {
+				d = ob.Target
+			}
+			if d.IsValid() {
+				rt.Host = d.Address.String()
+				rt.Port = int(d.Port)
+				rt.Network = d.Network.SystemString()
+			}
+		}
+	}
+	return rt
+}
+
+var _ dispatcher.RouteObserver = (*conn)(nil)
+
 // conn is the Shaper of one connection.
 type conn struct {
-	l        *Limiter
-	ctx      context.Context
-	identity string
-	nid      string
-	user     *userState
-	node     *nodeState
-	ip       string
-	ipc      *ipCounter // bytes per client IP
-	rec      Recorder   // traffic monitoring, nil when off
-	budget   *budget    // nil: no traffic limit
-	up, down atomic.Int64
-	id       uint64    // live connection id (monitoring on)
-	start    time.Time // admitted at (monitoring on)
-	seq      uint64    // admission order
-	cut      atomic.Pointer[error]
-	released bool // counted out already (cut by a lowered limit; under Limiter.mu)
+	l         *Limiter
+	sctx      context.Context
+	sCancel   context.CancelFunc
+	stopAfter func() bool
+	closeOnce sync.Once
+	route     atomic.Pointer[ConnRoute]
+	identity  string
+	nid       string
+	user      *userState
+	node      *nodeState
+	ip        string
+	ipc       *ipCounter // bytes per client IP
+	rec       Recorder   // traffic monitoring, nil when off
+	up, down  atomic.Int64
+	id        uint64    // live connection id (monitoring on)
+	start     time.Time // admitted at (monitoring on)
+	seq       uint64    // admission order
+	cut       atomic.Pointer[error]
+	released  bool // counted out already (cut by a lowered limit; under Limiter.mu)
+}
+
+func (c *conn) routeSnapshot() ConnRoute {
+	if p := c.route.Load(); p != nil {
+		return *p
+	}
+	return ConnRoute{}
+}
+
+// OnRoute implements dispatcher.RouteObserver, capturing Xray's resolved /
+// sniffed destination and routing decision atomically before outbound dispatch.
+func (c *conn) OnRoute(target xnet.Destination, protocol, outboundTag, ruleTag string) {
+	next := c.routeSnapshot()
+	if target.IsValid() {
+		next.Host = target.Address.String()
+		next.Port = int(target.Port)
+		next.Network = target.Network.SystemString()
+	}
+	if protocol != "" {
+		next.Protocol = protocol
+	}
+	if outboundTag != "" {
+		next.OutboundTag = outboundTag
+	}
+	if ruleTag != "" {
+		next.RuleTag = ruleTag
+	}
+	c.route.Store(&next)
 }
 
 // cutErr is why a lowered limit ended the connection (nil: it may run).
@@ -477,7 +651,10 @@ func (c *conn) cutErr() error {
 }
 
 func (c *conn) Uplink(n int32) error {
-	if c.l.isBlocked(c.identity) || !c.budget.spend(n) {
+	if c.l.isBlocked(c.identity) || !c.l.budgetOf(c.identity).spend(n) {
+		if c.sCancel != nil {
+			c.sCancel()
+		}
 		return ErrBlocked
 	}
 	if err := c.cutErr(); err != nil {
@@ -489,10 +666,16 @@ func (c *conn) Uplink(n int32) error {
 	c.user.upN.Add(int64(n))
 	c.user.liveUp.Add(int64(n))
 	c.user.tickUp.Add(int64(n))
-	if err := c.user.up.wait(c.ctx, int(n)); err != nil {
+	if err := c.user.up.wait(c.sctx, int(n)); err != nil {
+		if cerr := c.cutErr(); cerr != nil {
+			return cerr
+		}
 		return err
 	}
-	if err := c.node.up.wait(c.ctx, int(n)); err != nil {
+	if err := c.node.up.wait(c.sctx, int(n)); err != nil {
+		if cerr := c.cutErr(); cerr != nil {
+			return cerr
+		}
 		return err
 	}
 	if c.ipc != nil {
@@ -505,7 +688,10 @@ func (c *conn) Uplink(n int32) error {
 }
 
 func (c *conn) Downlink(n int32) error {
-	if c.l.isBlocked(c.identity) || !c.budget.spend(n) {
+	if c.l.isBlocked(c.identity) || !c.l.budgetOf(c.identity).spend(n) {
+		if c.sCancel != nil {
+			c.sCancel()
+		}
 		return ErrBlocked
 	}
 	if err := c.cutErr(); err != nil {
@@ -517,10 +703,16 @@ func (c *conn) Downlink(n int32) error {
 	c.user.downN.Add(int64(n))
 	c.user.liveDown.Add(int64(n))
 	c.user.tickDown.Add(int64(n))
-	if err := c.user.down.wait(c.ctx, int(n)); err != nil {
+	if err := c.user.down.wait(c.sctx, int(n)); err != nil {
+		if cerr := c.cutErr(); cerr != nil {
+			return cerr
+		}
 		return err
 	}
-	if err := c.node.down.wait(c.ctx, int(n)); err != nil {
+	if err := c.node.down.wait(c.sctx, int(n)); err != nil {
+		if cerr := c.cutErr(); cerr != nil {
+			return cerr
+		}
 		return err
 	}
 	if c.ipc != nil {
@@ -533,19 +725,28 @@ func (c *conn) Downlink(n int32) error {
 }
 
 func (c *conn) Close() {
-	if c.user == nil {
-		return
-	}
-	if c.rec != nil {
-		c.l.live.Delete(c)
-		c.rec.Record(c.ctx, c.identity, c.up.Load(), c.down.Load())
-	}
-	c.l.mu.Lock()
-	defer c.l.mu.Unlock()
-	if c.ipc != nil {
-		c.ipc.refs--
-	}
-	c.release()
+	c.closeOnce.Do(func() {
+		if c.stopAfter != nil {
+			c.stopAfter()
+		}
+		if c.sCancel != nil {
+			c.sCancel()
+		}
+		if c.user == nil {
+			return
+		}
+		if c.rec != nil {
+			c.l.live.Delete(c)
+			rt := c.routeSnapshot()
+			c.rec.RecordRoute(c.identity, rt.Host, rt.Port, rt.Network, rt.Protocol, c.up.Load(), c.down.Load())
+		}
+		c.l.mu.Lock()
+		defer c.l.mu.Unlock()
+		if c.ipc != nil {
+			c.ipc.refs--
+		}
+		c.release()
+	})
 }
 
 // release takes the connection out of its user's counts (under Limiter.mu).
@@ -554,14 +755,19 @@ func (c *conn) release() {
 		return
 	}
 	c.released = true
+	now := c.l.now()
 	delete(c.user.open, c)
 	c.user.conns--
 	if c.user.nodeConns[c.nid]--; c.user.nodeConns[c.nid] <= 0 {
 		delete(c.user.nodeConns, c.nid)
 	}
+	if c.node != nil {
+		c.node.conns--
+		c.node.lastSeen = now
+	}
 	if d := c.user.devices[c.ip]; d != nil {
 		d.conns--
-		d.lastSeen = c.l.now()
+		d.lastSeen = now
 	}
 }
 
@@ -620,6 +826,9 @@ func (l *Limiter) enforce(key string) {
 // cutBy ends the connection because of err (under Limiter.mu).
 func (c *conn) cutBy(err error) {
 	c.cut.Store(&err)
+	if c.sCancel != nil {
+		c.sCancel()
+	}
 	c.release()
 }
 
@@ -804,7 +1013,8 @@ func (l *Limiter) SetCluster(c agentproto.ClusterLimits) {
 }
 
 // ExpireCluster drops cluster state the panel stopped refreshing: those
-// users are back to their per-server limits.
+// users are back to their per-server limits. It also prunes stale devices
+// and completely idle user/node state entries.
 func (l *Limiter) ExpireCluster() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -813,6 +1023,31 @@ func (l *Limiter) ExpireCluster() {
 		if now.After(ce.expires) {
 			delete(l.cluster, uid)
 			l.setUserRate(uid)
+		}
+	}
+	l.sweepIdleLocked(now)
+}
+
+// sweepIdleLocked prunes expired device slots (even when MaxIPs == 0) and
+// removes completely idle userState / nodeState entries (under l.mu).
+func (l *Limiter) sweepIdleLocked(now time.Time) {
+	for key, st := range l.ustate {
+		for addr, d := range st.devices {
+			if d.conns <= 0 && now.Sub(d.lastSeen) > DeviceGrace {
+				delete(st.devices, addr)
+			}
+		}
+		if st.conns <= 0 && len(st.open) == 0 && len(st.devices) == 0 &&
+			st.upN.Load() == 0 && st.downN.Load() == 0 &&
+			st.liveUp.Load() == 0 && st.liveDown.Load() == 0 &&
+			st.tickUp.Load() == 0 && st.tickDown.Load() == 0 &&
+			l.autoUntil(userOf(key)).IsZero() {
+			delete(l.ustate, key)
+		}
+	}
+	for nid, ns := range l.nstate {
+		if ns.conns <= 0 && !ns.lastSeen.IsZero() && now.Sub(ns.lastSeen) > DeviceGrace {
+			delete(l.nstate, nid)
 		}
 	}
 }

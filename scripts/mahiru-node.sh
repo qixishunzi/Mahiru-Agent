@@ -18,7 +18,8 @@ if [ -z "${BASH_VERSION:-}" ]; then
 fi
 set -euo pipefail
 
-PANEL="__MAHIRU_PANEL_URL__"
+DEFAULT_PANEL="__MAHIRU_PANEL_URL__"
+PANEL=""
 TOKEN=""
 PIN=""
 MODE="ws"
@@ -116,10 +117,40 @@ agent_log() { # agent_log LINES [follow]
 }
 cfg_value() { "$BIN" info --config "$CONF" 2>/dev/null | sed -n "s/^$1=//p"; }
 
+# extract string field $2 from JSON file $1 without external jq dependency
+json_field() {
+  local f="$1" k="$2"
+  [ -f "$f" ] || return 0
+  sed -nE 's/.*"'"$k"'"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' "$f" | head -1
+}
+
+# active panel URL: CLI --panel > agent.json (/etc/mahiru or /etc/mahiru-agent) > baked-in __MAHIRU_PANEL_URL__
+panel_url() {
+  if [ -n "$PANEL" ]; then
+    echo "${PANEL%/}"
+    return
+  fi
+  local u="" f
+  for f in "/etc/mahiru-agent/agent.json" "$CONF"; do
+    if [ -f "$f" ]; then
+      u="$(json_field "$f" panel_url)"
+      [ -n "$u" ] && break
+    fi
+  done
+  if [ -z "$u" ] && [ -x "$BIN" ] && [ -f "$CONF" ]; then
+    u="$(cfg_value panel_url)"
+  fi
+  if [ -n "$u" ]; then
+    echo "${u%/}"
+  else
+    echo "${DEFAULT_PANEL%/}"
+  fi
+}
+
 # panel URL and pin of an installed agent (unless given on the command line)
 load_panel() {
+  PANEL="$(panel_url)"
   if installed; then
-    case "$PANEL" in http://* | https://*) ;; *) PANEL="$(cfg_value panel_url)" ;; esac
     [ -n "$PIN" ] || PIN="$(cfg_value panel_pin)"
   fi
   case "$PANEL" in http://* | https://*) ;; *) die "不知道面板地址，请加 --panel <面板地址>" ;; esac
@@ -244,7 +275,7 @@ cmd_install() {
   # already installed (another panel, or this server added again): the
   # panel's install command reinstalls and registers with the new token
   local again=0
-  installed && { again=1; info "Agent 已安装（面板 $(cfg_value panel_url)），重新安装并注册到 $PANEL"; }
+  installed && { again=1; info "Agent 已安装（面板 $(panel_url)），重新安装并注册到 $PANEL"; }
   workdir; local tmp="$WORK"
   download_agent "$tmp/mahiru-agent"
   [ "$again" -eq 1 ] && svc stop 2>/dev/null || true
@@ -314,7 +345,7 @@ cmd_uninstall() {
   [ "$INIT" != systemd ] || systemctl daemon-reload || true
   # remove Mahiru-owned network objects only
   command -v nft >/dev/null && { nft delete table inet mahiru_hop 2>/dev/null || true; nft delete table ip mahiru_fwd 2>/dev/null || true; nft delete table ip6 mahiru_fwd 2>/dev/null || true; }
-  for i in $(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep '^mh' || true); do ip link del dev "$i" 2>/dev/null || true; done
+  for i in $(ip -o link show 2>/dev/null | awk -F': ' '{split($2,a,"@"); print a[1]}' | grep '^mh' || true); do ip link del dev "$i" 2>/dev/null || true; done
   rm -f /etc/nginx/conf.d/mahiru-*.conf /etc/nginx/mahiru-stream.d/mahiru-*.conf 2>/dev/null || true
   command -v nginx >/dev/null && nginx -t >/dev/null 2>&1 && nginx -s reload 2>/dev/null || true
   rm -f "$CONF"
@@ -335,7 +366,7 @@ cmd_status() {
   echo "${B}Mahiru Agent${N}"
   echo "  版本      $("$BIN" version | awk '{print $2}')"
   echo "  状态      $( [ "$st" = active ] && echo "${G}运行中${N}" || echo "${R}${st:-未运行}${N}")"
-  echo "  面板      $(cfg_value panel_url)$( [ -n "$(cfg_value panel_pin)" ] && echo "（证书指纹校验）")"
+  echo "  面板      $(panel_url)$( [ -n "$(cfg_value panel_pin)" ] && echo "（证书指纹校验）")"
   echo "  服务器 ID $(cfg_value server_id)"
   echo "  连接方式  $(cfg_value mode)"
   local last
@@ -357,7 +388,7 @@ menu() {
     if installed; then
       local st; st="$(svc_state)"
       echo "  版本 $("$BIN" version | awk '{print $2}')   状态 $( [ "$st" = active ] && echo "${G}运行中${N}" || echo "${R}${st:-未运行}${N}")"
-      echo "  面板 $(cfg_value panel_url)"
+      echo "  面板 $(panel_url)"
     else
       echo "  ${Y}Agent 未安装${N}（安装命令在面板“服务器 → 添加服务器”里生成）"
     fi

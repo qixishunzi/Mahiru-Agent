@@ -45,13 +45,16 @@ type Traffic struct{ Up, Down int64 }
 
 // Runtime owns the embedded Xray instance.
 type Runtime struct {
-	mu       sync.Mutex
-	inst     *core.Instance
-	cfg      []byte
-	plan     *plan
-	started  time.Time
-	lastErr  string
-	restarts int
+	mu               sync.Mutex
+	inst             *core.Instance
+	cfg              []byte
+	plan             *plan
+	started          time.Time
+	lastErr          string
+	restarts         int
+	pendingUsers     map[string]Traffic
+	pendingInbounds  map[string]Traffic
+	pendingOutbounds map[string]Traffic
 }
 
 // New returns an idle runtime.
@@ -121,6 +124,7 @@ func (r *Runtime) restart(cfg []byte, p *plan) error {
 	}
 	prevCfg, prevPlan := r.cfg, r.plan
 	if r.inst != nil {
+		r.harvestLocked()
 		r.inst.Close()
 		r.inst = nil
 	}
@@ -162,11 +166,12 @@ func (r *Runtime) startLocked(cfg []byte, p *plan) error {
 	return nil
 }
 
-// Stop closes the instance.
+// Stop harvests remaining traffic counters and closes the instance.
 func (r *Runtime) Stop() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.inst != nil {
+		r.harvestLocked()
 		r.inst.Close()
 	}
 	r.inst, r.cfg, r.plan = nil, nil, nil
@@ -194,13 +199,19 @@ func (r *Runtime) Status() Status {
 	return st
 }
 
-// TakeStats returns and resets the traffic counters: per user (email) and per
-// inbound / outbound tag.
-func (r *Runtime) TakeStats() (users, inbounds, outbounds map[string]Traffic) {
-	users, inbounds, outbounds = map[string]Traffic{}, map[string]Traffic{}, map[string]Traffic{}
-	r.mu.Lock()
-	inst := r.inst
-	r.mu.Unlock()
+func (r *Runtime) harvestLocked() {
+	if r.inst == nil {
+		return
+	}
+	if r.pendingUsers == nil {
+		r.pendingUsers = map[string]Traffic{}
+		r.pendingInbounds = map[string]Traffic{}
+		r.pendingOutbounds = map[string]Traffic{}
+	}
+	harvestInstance(r.inst, r.pendingUsers, r.pendingInbounds, r.pendingOutbounds)
+}
+
+func harvestInstance(inst *core.Instance, users, inbounds, outbounds map[string]Traffic) {
 	if inst == nil {
 		return
 	}
@@ -239,6 +250,25 @@ func (r *Runtime) TakeStats() (users, inbounds, outbounds map[string]Traffic) {
 		m[id] = t
 		return true
 	})
+}
+
+// TakeStats returns and resets the traffic counters: per user (email) and per
+// inbound / outbound tag (including counters harvested before restarts/stops).
+func (r *Runtime) TakeStats() (users, inbounds, outbounds map[string]Traffic) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.harvestLocked()
+	users, inbounds, outbounds = r.pendingUsers, r.pendingInbounds, r.pendingOutbounds
+	r.pendingUsers, r.pendingInbounds, r.pendingOutbounds = nil, nil, nil
+	if users == nil {
+		users = map[string]Traffic{}
+	}
+	if inbounds == nil {
+		inbounds = map[string]Traffic{}
+	}
+	if outbounds == nil {
+		outbounds = map[string]Traffic{}
+	}
 	return
 }
 
@@ -247,12 +277,14 @@ func (r *Runtime) TakeStats() (users, inbounds, outbounds map[string]Traffic) {
 func (r *Runtime) PeekUsers() map[string]Traffic {
 	out := map[string]Traffic{}
 	r.mu.Lock()
-	inst := r.inst
-	r.mu.Unlock()
-	if inst == nil {
+	defer r.mu.Unlock()
+	for id, t := range r.pendingUsers {
+		out[id] = t
+	}
+	if r.inst == nil {
 		return out
 	}
-	sm, ok := inst.GetFeature(stats.ManagerType()).(interface {
+	sm, ok := r.inst.GetFeature(stats.ManagerType()).(interface {
 		VisitCounters(func(string, stats.Counter) bool)
 	})
 	if !ok {

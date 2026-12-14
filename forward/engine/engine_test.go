@@ -248,6 +248,67 @@ func TestUDPForward(t *testing.T) {
 	}
 }
 
+func TestUDPDownlinkQuotaAndReplacedRuleCounterHarvest(t *testing.T) {
+	up, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer up.Close()
+	go func() {
+		b := make([]byte, 1500)
+		for {
+			n, a, err := up.ReadFromUDP(b)
+			if err != nil {
+				return
+			}
+			// Reply with 200 bytes for a 4-byte ping so downlink exhausts quota
+			_, _ = up.WriteToUDP(bytes.Repeat([]byte("D"), 200+n-n), a)
+		}
+	}()
+	port := freePort(t)
+	e := New()
+	defer e.Close()
+	rule := agentproto.ForwardRule{
+		ID:         "uq",
+		Protocol:   "udp",
+		Listen:     "127.0.0.1:" + strconv.Itoa(port),
+		Targets:    []agentproto.ForwardTarget{{Address: up.LocalAddr().String()}},
+		QuotaBytes: 150,
+	}
+	if err := e.Apply([]agentproto.ForwardRule{rule}); err != nil {
+		t.Fatal(err)
+	}
+	c, err := net.Dial("udp", rule.Listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(time.Second))
+	_, _ = c.Write([]byte("ping"))
+	b := make([]byte, 512)
+	n, err := c.Read(b)
+	if err != nil || n != 200 {
+		t.Fatalf("first udp packet: n=%d err=%v", n, err)
+	}
+	time.Sleep(30 * time.Millisecond)
+
+	// Quota (150) was exhausted by 4 up + 200 down = 204 bytes -> second packet must be dropped!
+	_ = c.SetDeadline(time.Now().Add(200 * time.Millisecond))
+	_, _ = c.Write([]byte("ping"))
+	if _, err := c.Read(b); err == nil {
+		t.Fatal("UDP session kept forwarding after downlink exhausted QuotaBytes")
+	}
+
+	// Replace/remove all rules BEFORE calling Collect(): counters must still be harvested!
+	if err := e.Apply(nil); err != nil {
+		t.Fatal(err)
+	}
+	items := e.Collect()
+	if len(items) != 1 || items[0].ID != "uq" || items[0].Up < 4 || items[0].Down < 200 {
+		t.Fatalf("counters lost when rule was removed before Collect: %+v", items)
+	}
+}
+
 func TestProxyProtocolHeaders(t *testing.T) {
 	src := &net.TCPAddr{IP: net.ParseIP("192.0.2.1"), Port: 1234}
 	dst := &net.TCPAddr{IP: net.ParseIP("198.51.100.2"), Port: 443}

@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/qixishunzi/Mahiru-Agent/agent/xrayrt"
@@ -39,13 +40,58 @@ type Applier struct {
 	// Geo fetches geo databases from the panel (nil: only local files).
 	Geo GeoFetch
 
-	mu      sync.Mutex
-	current *agentproto.Bundle
-	certSig string // certificate versions the running core was started with
-	coreID  string
-	geo     geoCache
-	stopped bool              // Xray stopped from the panel (persisted in state/core-stopped)
-	dnsEnv  agentproto.DNSEnv // last check of the server's resolver
+	actMu           sync.Mutex // serialises Apply, Restore, Reblock, StopCore, StartCore, RestartCore, SetDNSEnv
+	mu              sync.Mutex
+	current         *agentproto.Bundle
+	certSig         string // certificate versions the running core was started with
+	coreID          string
+	geo             geoCache
+	stopped         bool              // Xray stopped from the panel (persisted in state/core-stopped)
+	dnsEnv          agentproto.DNSEnv // last check of the server's resolver
+	suppressReblock atomic.Bool
+	hasLastBlocked  bool
+	lastBlocked     map[string]bool
+}
+
+// ReblockSuppressed reports whether an Apply/Restore is currently updating
+// Guard access right before activating the bundle itself.
+func (a *Applier) ReblockSuppressed() bool { return a.suppressReblock.Load() }
+
+func (a *Applier) setAccessSuppressed(acc agentproto.Access) {
+	a.suppressReblock.Store(true)
+	defer a.suppressReblock.Store(false)
+	a.setAccess(acc)
+}
+
+func copySet(m map[string]bool) map[string]bool {
+	cp := make(map[string]bool, len(m))
+	for k, v := range m {
+		if v {
+			cp[k] = true
+		}
+	}
+	return cp
+}
+
+func sameSet(a, b map[string]bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if !b[k] {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *Applier) needsReblockLocked(curBlocked map[string]bool) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.hasLastBlocked {
+		return true
+	}
+	return !sameSet(curBlocked, a.lastBlocked)
 }
 
 func (a *Applier) stoppedFile() string { return filepath.Join(a.stateDir(), "core-stopped") }
@@ -60,6 +106,8 @@ func (a *Applier) CoreStopped() bool {
 // StopCore stops Xray and keeps it stopped (new configurations are still
 // taken, but not run) until StartCore.
 func (a *Applier) StopCore() error {
+	a.actMu.Lock()
+	defer a.actMu.Unlock()
 	a.mu.Lock()
 	a.stopped = true
 	a.mu.Unlock()
@@ -75,13 +123,15 @@ func (a *Applier) StopCore() error {
 
 // StartCore clears a stop and (re)starts Xray with the current configuration.
 func (a *Applier) StartCore(ctx context.Context) error {
+	a.actMu.Lock()
+	defer a.actMu.Unlock()
 	a.mu.Lock()
 	a.stopped = false
 	a.mu.Unlock()
 	if err := os.Remove(a.stoppedFile()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return a.RestartCore(ctx)
+	return a.restartCoreLocked(ctx)
 }
 
 // DNSStatus is the last checked state of the server's resolver ("" before the first check).
@@ -101,6 +151,8 @@ func (a *Applier) DNSEnv() agentproto.DNSEnv {
 // SetDNSEnv records a check and, when the state changed and the running
 // configuration is in DNS auto mode, renders and applies it again.
 func (a *Applier) SetDNSEnv(ctx context.Context, env agentproto.DNSEnv) {
+	a.actMu.Lock()
+	defer a.actMu.Unlock()
 	a.mu.Lock()
 	changed := env.Status != a.dnsEnv.Status
 	a.dnsEnv = env
@@ -110,7 +162,9 @@ func (a *Applier) SetDNSEnv(ctx context.Context, env agentproto.DNSEnv) {
 		return
 	}
 	slog.Info("server DNS changed; applying the configuration again", "dns", env.Status)
-	a.Reblock(ctx)
+	if err := a.activate(ctx, cur, nil); err != nil {
+		slog.Error("re-applying configuration after DNS change failed", "err", err)
+	}
 }
 
 // NewApplier creates an applier.
@@ -154,6 +208,8 @@ func (a *Applier) Applied() (int64, string) {
 // Restore loads the last applied bundle from disk and starts it. Used at
 // startup so services run even when the panel is unreachable.
 func (a *Applier) Restore(ctx context.Context) error {
+	a.actMu.Lock()
+	defer a.actMu.Unlock()
 	raw, err := os.ReadFile(filepath.Join(a.stateDir(), "current.json"))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -165,13 +221,16 @@ func (a *Applier) Restore(ctx context.Context) error {
 	if err := json.Unmarshal(raw, &b); err != nil {
 		return err
 	}
-	a.setAccess(b.Access)
-	if err := a.activate(ctx, &b, nil); err != nil {
-		return fmt.Errorf("restore revision %d: %w", b.Revision, err)
-	}
 	a.mu.Lock()
 	a.current = &b
 	a.mu.Unlock()
+	a.setAccessSuppressed(b.Access)
+	if err := a.activate(ctx, &b, nil); err != nil {
+		a.mu.Lock()
+		a.current = nil
+		a.mu.Unlock()
+		return fmt.Errorf("restore revision %d: %w", b.Revision, err)
+	}
 	slog.Info("restored last applied configuration", "revision", b.Revision)
 	return nil
 }
@@ -183,6 +242,8 @@ func (a *Applier) Apply(ctx context.Context, b *agentproto.Bundle) agentproto.St
 		rep.Status, rep.Stage, rep.Error = agentproto.StatusFailed, "verify_digest", "bundle digest mismatch"
 		return rep
 	}
+	a.actMu.Lock()
+	defer a.actMu.Unlock()
 	a.mu.Lock()
 	prev := a.current
 	a.mu.Unlock()
@@ -191,10 +252,16 @@ func (a *Applier) Apply(ctx context.Context, b *agentproto.Bundle) agentproto.St
 		a.mu.Lock()
 		cp := *prev
 		cp.Revision = b.Revision
+		cp.Access = b.Access
 		a.current = &cp
 		a.mu.Unlock()
 		a.persist(&cp)
-		a.setAccess(b.Access)
+		a.setAccessSuppressed(b.Access)
+		if a.Guard != nil && a.needsReblockLocked(a.Guard.Blocked()) {
+			if err := a.activate(ctx, &cp, nil); err != nil {
+				slog.Error("re-applying access restrictions failed", "err", err)
+			}
+		}
 		rep.Status = agentproto.StatusApplied
 		return rep
 	}
@@ -216,12 +283,18 @@ func (a *Applier) Apply(ctx context.Context, b *agentproto.Bundle) agentproto.St
 		a.snapshot(prev)
 	}
 	// 4. apply + 5. verify
-	a.setAccess(b.Access)
+	a.mu.Lock()
+	a.current = b
+	a.mu.Unlock()
+	a.setAccessSuppressed(b.Access)
 	if err := a.activate(ctx, b, prev); err != nil {
 		slog.Error("apply failed; rolling back", "revision", b.Revision, "err", err)
 		rep.Status, rep.Stage, rep.Error = agentproto.StatusRolledBack, "apply", err.Error()
+		a.mu.Lock()
+		a.current = prev
+		a.mu.Unlock()
 		if prev != nil {
-			a.setAccess(prev.Access)
+			a.setAccessSuppressed(prev.Access)
 			if rerr := a.activate(ctx, prev, b); rerr != nil {
 				rep.Status = agentproto.StatusFailed
 				rep.Error += "; rollback failed: " + rerr.Error()
@@ -233,9 +306,6 @@ func (a *Applier) Apply(ctx context.Context, b *agentproto.Bundle) agentproto.St
 		}
 		return rep
 	}
-	a.mu.Lock()
-	a.current = b
-	a.mu.Unlock()
 	a.persist(b)
 	rep.Status = agentproto.StatusApplied
 	return rep
@@ -271,7 +341,25 @@ func (a *Applier) stageAndValidate(ctx context.Context, b *agentproto.Bundle, st
 			return err
 		}
 	}
-	return engine.Validate(b.Forward)
+	if err := engine.Validate(b.Forward); err != nil {
+		return err
+	}
+	var nft []agentproto.ForwardRule
+	for _, r := range b.Forward {
+		if r.Engine == "nftables" {
+			nft = append(nft, r)
+		}
+	}
+	if _, err := buildNftForwardScript(nft); err != nil {
+		return err
+	}
+	if err := validatePortHops(b.PortHops); err != nil {
+		return err
+	}
+	if _, err := planWireGuardInterfaces(b.WireGuard); err != nil {
+		return err
+	}
+	return nil
 }
 
 func listenSet(b *agentproto.Bundle) map[string]bool {
@@ -415,7 +503,14 @@ func (a *Applier) activate(ctx context.Context, b, other *agentproto.Bundle) err
 			return fmt.Errorf("nginx: %w", err)
 		}
 	}
-	return a.verify(ctx, restarted)
+	if err := a.verify(ctx, restarted); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.lastBlocked = copySet(blocked)
+	a.hasLastBlocked = true
+	a.mu.Unlock()
+	return nil
 }
 
 func certVersions(cs []agentproto.Certificate) string {
@@ -452,10 +547,16 @@ func (a *Applier) verify(ctx context.Context, cores []agentproto.CoreConfig) err
 
 // RestartCore restarts the embedded core with the current configuration.
 func (a *Applier) RestartCore(ctx context.Context) error {
+	a.actMu.Lock()
+	defer a.actMu.Unlock()
+	return a.restartCoreLocked(ctx)
+}
+
+func (a *Applier) restartCoreLocked(ctx context.Context) error {
 	a.mu.Lock()
 	a.certSig = "-" // differs from any real signature: forces a restart
+	cur := a.current
 	a.mu.Unlock()
-	cur := a.Current()
 	if cur == nil {
 		return errors.New("no configuration applied yet")
 	}
@@ -471,8 +572,18 @@ func (a *Applier) CoreInstanceID() string {
 
 // Reblock re-renders cores after the guard's blocked set changed.
 func (a *Applier) Reblock(ctx context.Context) {
-	cur := a.Current()
+	if a.ReblockSuppressed() {
+		return
+	}
+	a.actMu.Lock()
+	defer a.actMu.Unlock()
+	a.mu.Lock()
+	cur := a.current
+	a.mu.Unlock()
 	if cur == nil {
+		return
+	}
+	if a.Guard != nil && !a.needsReblockLocked(a.Guard.Blocked()) {
 		return
 	}
 	if err := a.activate(ctx, cur, nil); err != nil {

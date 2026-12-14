@@ -21,10 +21,36 @@ func TestUninstallSafety(t *testing.T) {
 	if !strings.Contains(s, `CONF='/etc/mahiru/agent'\''s.json'`) {
 		t.Fatalf("paths not quoted for sh:\n%s", s)
 	}
-	for _, step := range []string{"systemctl disable --now mahiru-agent", "rc-update del mahiru-agent", `rm -rf "$DATA"`, `rm -f "$BIN"`} {
+	for _, step := range []string{"systemctl disable --now mahiru-agent", "rc-update del mahiru-agent", `rm -rf "$DATA"`, `rm -f "$BIN"`, `rm -f "$0"`, `split($2,a,"@")`} {
 		if !strings.Contains(s, step) {
 			t.Errorf("script misses %q", step)
 		}
+	}
+}
+
+func TestWriteUninstallScriptFallbackAndSelfDelete(t *testing.T) {
+	sharedDir := filepath.Join(t.TempDir(), "run")
+	if err := os.MkdirAll(sharedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	missingDir := filepath.Join(t.TempDir(), "does-not-exist", "nested")
+	fallbackDir := t.TempDir()
+
+	body := uninstallScript("/usr/local/bin/mahiru-agent", "/etc/mahiru/agent.json", "/var/lib/mahiru-agent")
+	p, err := writeUninstallScript(body, missingDir, sharedDir, fallbackDir)
+	if err != nil {
+		t.Fatalf("writeUninstallScript failed: %v", err)
+	}
+	defer os.Remove(p)
+	if filepath.Dir(p) != sharedDir {
+		t.Fatalf("script placed in %q, want %q", filepath.Dir(p), sharedDir)
+	}
+	got, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != body || !strings.Contains(string(got), `rm -f "$0"`) {
+		t.Fatalf("unexpected script content:\n%s", got)
 	}
 }
 

@@ -269,7 +269,11 @@ func download(ctx context.Context, dial func(context.Context, string, string) (n
 			defer wg.Done()
 			buf := make([]byte, 64<<10)
 			for ctx.Err() == nil {
-				req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+				if err != nil {
+					add(0, err)
+					return
+				}
 				resp, err := hc.Do(req)
 				if err == nil && resp.StatusCode/100 != 2 {
 					resp.Body.Close()

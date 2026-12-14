@@ -46,6 +46,9 @@ func (b *lineBuffer) Write(p []byte) (int, error) {
 }
 
 func (b *lineBuffer) last(n int) []string {
+	if n <= 0 {
+		return nil
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if n > len(b.lines) {
@@ -53,6 +56,9 @@ func (b *lineBuffer) last(n int) []string {
 	}
 	return append([]string(nil), b.lines[len(b.lines)-n:]...)
 }
+
+// Tail returns up to the last n buffered log lines (nil when n <= 0).
+func (b *lineBuffer) Tail(n int) []string { return b.last(n) }
 
 func (b *lineBuffer) drain() []string {
 	b.mu.Lock()

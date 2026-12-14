@@ -39,15 +39,10 @@ func New(max int) *Recorder {
 	return &Recorder{max: max, m: map[key]*agentproto.MonitorItem{}}
 }
 
-// Record books one finished connection.
-func (r *Recorder) Record(ctx context.Context, identity string, up, down int64) {
-	host, port, network := Target(ctx)
+// RecordRoute books one finished connection from a race-free route snapshot.
+func (r *Recorder) RecordRoute(identity, host string, port int, network, proto string, up, down int64) {
 	if host == "" {
 		return
-	}
-	proto := ""
-	if c := session.ContentFromContext(ctx); c != nil {
-		proto = c.Protocol
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -70,6 +65,12 @@ func (r *Recorder) Record(ctx context.Context, identity string, up, down int64) 
 	if it.Protocol == "" {
 		it.Protocol = proto
 	}
+}
+
+// Record books one finished connection from a static context.
+func (r *Recorder) Record(ctx context.Context, identity string, up, down int64) {
+	host, port, network := Target(ctx)
+	r.RecordRoute(identity, host, port, network, Protocol(ctx), up, down)
 }
 
 // Take returns the items since the last call and starts over.

@@ -86,7 +86,11 @@ func (g *Guard) offlineExpired(now time.Time) bool {
 	if last.IsZero() {
 		return false
 	}
-	return now.Sub(last) > grace
+	d := now.Sub(last)
+	if d < 0 {
+		return false
+	}
+	return d > grace
 }
 
 // Evaluate recomputes the blocked set and notifies on change.

@@ -212,4 +212,28 @@ func TestEmbeddedXrayEndToEnd(t *testing.T) {
 	if got, _, err := fetch(bp, org.URL, 1000); err != nil || got != 1000 {
 		t.Fatalf("running config disturbed by validation: %v", err)
 	}
+
+	// 7. Stopping Xray harvests uncollected traffic counters so TakeStats loses nothing
+	_, _, _ = srv.TakeStats()
+	if got, _, err := fetch(bp, org.URL, 150_000); err != nil || got != 150_000 {
+		t.Fatalf("bob download before Stop: %d %v", got, err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	srv.Stop()
+	usersAfterStop, _, _ := srv.TakeStats()
+	if usersAfterStop[bob.email].Down < 150_000 {
+		t.Fatalf("counters lost on srv.Stop(): %v", usersAfterStop)
+	}
+}
+
+func TestFakeDNSFeatureCompiledIn(t *testing.T) {
+	cfg := []byte(`{
+		"log": {"loglevel": "warning", "access": "none"},
+		"dns": {"servers": ["fakedns"]},
+		"fakedns": [{"ipPool": "198.18.0.0/15", "poolSize": 1024}],
+		"outbounds": [{"tag": "direct", "protocol": "freedom"}]
+	}`)
+	if err := Validate(cfg); err != nil {
+		t.Fatalf("fakedns config rejected: %v", err)
+	}
 }

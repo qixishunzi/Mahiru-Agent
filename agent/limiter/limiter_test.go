@@ -238,9 +238,18 @@ func TestTrafficBudgetIsCountedLive(t *testing.T) {
 	}
 }
 
-type nopRec struct{ n int }
+type nopRec struct {
+	n     int
+	host  string
+	port  int
+	netw  string
+	proto string
+}
 
-func (r *nopRec) Record(context.Context, string, int64, int64) { r.n++ }
+func (r *nopRec) RecordRoute(_ string, host string, port int, network, protocol string, _, _ int64) {
+	r.n++
+	r.host, r.port, r.netw, r.proto = host, port, network, protocol
+}
 
 // TestLiveConnections: while monitoring is on, open connections are listed
 // with their bytes so far and leave the list when they close.

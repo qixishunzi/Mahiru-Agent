@@ -1,6 +1,9 @@
 package agent
 
 import (
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"path/filepath"
 	"strings"
@@ -91,6 +94,42 @@ func filterStrings(v any, blocked map[string]bool) ([]any, bool, bool) {
 	return out, true, changed
 }
 
+func dummyAccount() map[string]any {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	randHex := hex.EncodeToString(b)
+	return map[string]any{"user": "__mahiru_blocked_" + randHex, "pass": randHex}
+}
+
+func dummySSUser(settings map[string]any, first any) map[string]any {
+	method, _ := settings["method"].(string)
+	keyLen := 32
+	if strings.EqualFold(method, "2022-blake3-aes-128-gcm") {
+		keyLen = 16
+	}
+	var userMethod string
+	if m, ok := first.(map[string]any); ok {
+		userMethod, _ = m["method"].(string)
+		if pw, ok := m["password"].(string); ok && pw != "" {
+			if raw, err := base64.StdEncoding.DecodeString(pw); err == nil && len(raw) > 0 {
+				if !strings.HasPrefix(strings.ToLower(method), "2022-") || len(raw) == 16 || len(raw) == 32 {
+					keyLen = len(raw)
+				}
+			}
+		}
+	}
+	raw := make([]byte, keyLen)
+	_, _ = rand.Read(raw)
+	out := map[string]any{
+		"email":    "u.__mahiru_blocked__",
+		"password": base64.StdEncoding.EncodeToString(raw),
+	}
+	if userMethod != "" && !strings.HasPrefix(strings.ToLower(method), "2022-") {
+		out["method"] = userMethod
+	}
+	return out
+}
+
 func filterIdentities(cfg map[string]any, blocked map[string]bool) {
 	if ibs, ok := cfg["inbounds"].([]any); ok {
 		for _, ib := range ibs {
@@ -98,11 +137,36 @@ func filterIdentities(cfg map[string]any, blocked map[string]bool) {
 			if !ok {
 				continue
 			}
+			proto, _ := m["protocol"].(string)
 			if s, ok := m["settings"].(map[string]any); ok {
-				if l, ok := filterList(s["clients"], blocked); ok {
+				if orig, ok := s["clients"].([]any); ok {
+					l, _ := filterList(orig, blocked)
+					if proto == "shadowsocks" && len(orig) > 0 && len(l) == 0 {
+						method, _ := s["method"].(string)
+						pw, _ := s["password"].(string)
+						if strings.HasPrefix(strings.ToLower(method), "2022-") || pw != "" {
+							l = []any{dummySSUser(s, orig[0])}
+						}
+					}
 					s["clients"] = l
 				}
-				if l, ok := filterList(s["accounts"], blocked); ok {
+				if orig, ok := s["users"].([]any); ok {
+					l, _ := filterList(orig, blocked)
+					if len(orig) > 0 && len(l) == 0 {
+						switch proto {
+						case "shadowsocks":
+							l = []any{dummySSUser(s, orig[0])}
+						case "http", "socks":
+							l = []any{dummyAccount()}
+						}
+					}
+					s["users"] = l
+				}
+				if orig, ok := s["accounts"].([]any); ok {
+					l, _ := filterList(orig, blocked)
+					if len(orig) > 0 && len(l) == 0 {
+						l = []any{dummyAccount()}
+					}
 					s["accounts"] = l
 				}
 			}

@@ -5,6 +5,7 @@ package balancer
 
 import (
 	"hash/fnv"
+	"math"
 	"math/rand/v2"
 	"sort"
 	"sync"
@@ -310,7 +311,13 @@ func (b *Balancer) sticky(c []*Target, cost func(*Target) float64) *Target {
 	if b.current != nil {
 		for _, t := range c {
 			if t == b.current {
-				if cost(best) >= cost(t)*(1-float64(b.HysteresisPct)/100) {
+				cur := cost(t)
+				pct := float64(b.HysteresisPct) / 100
+				margin := math.Abs(cur) * pct
+				if margin < pct {
+					margin = pct
+				}
+				if cost(best) >= cur-margin {
 					return t
 				}
 				break
