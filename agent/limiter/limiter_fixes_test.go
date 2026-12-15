@@ -229,3 +229,62 @@ func TestStaleDeviceCannotBypassMaxIPsAndIdleSweep(t *testing.T) {
 		t.Fatalf("idle state leaked: ustate=%d nstate=%d", len(l.ustate), len(l.nstate))
 	}
 }
+
+// OfflineBudget only caps unacknowledged bytes when offline; online users with
+// remaining quota may download well past OfflineBudget without interruption.
+func TestOfflineBudgetAppliesOnlyWhenOffline(t *testing.T) {
+	l := New()
+	ctx := context.Background()
+	user := "u.usr1.n1"
+	admin := "u.adm1.n1"
+	l.SetBudgets(map[string]int64{user: 10_000, admin: -1})
+	l.SetOfflineBudget(1_000)
+	l.SetOffline(false)
+
+	s, err := l.Admit(ctx, inbound(user, "198.51.100.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// Online: 3x the offline budget passes without blocking.
+	if err := s.Downlink(3_000); err != nil {
+		t.Fatalf("online download blocked at 3000 bytes (budget 10000, offlineCap 1000): %v", err)
+	}
+	// Simulate panel acknowledging the 3000 bytes.
+	l.ReportedBytes(map[string]int64{user: 3_000})
+
+	// Agent goes offline: limited user gets up to OfflineBudget (1000 bytes), then blocks.
+	l.SetOffline(true)
+	if err := s.Downlink(800); err != nil {
+		t.Fatalf("offline traffic under offlineCap blocked: %v", err)
+	}
+	if err := s.Downlink(300); !errors.Is(err, ErrBlocked) {
+		t.Fatalf("offline traffic above offlineCap = %v, want ErrBlocked", err)
+	}
+	if _, err := l.Admit(ctx, inbound(user, "198.51.100.1")); !errors.Is(err, ErrBlocked) {
+		t.Fatalf("new conn while offlineCap exceeded = %v, want ErrBlocked", err)
+	}
+	// Unlimited identity (admin / unlimited plan) is never capped by offlineCap.
+	sa, err := l.Admit(ctx, inbound(admin, "198.51.100.2"))
+	if err != nil || sa.Downlink(5_000) != nil {
+		t.Fatalf("unlimited identity blocked while offline: %v", err)
+	}
+	sa.Close()
+
+	// Panel reconnects and acknowledges: user resumes up to actual remaining quota.
+	l.SetOffline(false)
+	l.ReportedBytes(map[string]int64{user: 1_100})
+	s2, err := l.Admit(ctx, inbound(user, "198.51.100.1"))
+	if err != nil {
+		t.Fatalf("reconnected user still blocked: %v", err)
+	}
+	defer s2.Close()
+	if err := s2.Downlink(5_000); err != nil {
+		t.Fatalf("resumed online download failed: %v", err)
+	}
+	// Exceeding actual remaining quota (10000 - 3000 - 1100 - 5000 = 900 left) STILL blocks online.
+	if err := s2.Downlink(1_000); !errors.Is(err, ErrBlocked) {
+		t.Fatalf("exceeding actual remaining quota online = %v, want ErrBlocked", err)
+	}
+}

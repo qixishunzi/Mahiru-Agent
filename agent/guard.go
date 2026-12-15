@@ -9,21 +9,26 @@ import (
 	"github.com/qixishunzi/Mahiru-Agent/agentproto"
 )
 
-// Guard enforces access locally: expiry, pre-allocated traffic budgets and
-// the offline grace policy. It works without the panel.
+const defaultOfflineBudgetDelay = 60 * time.Second
+
+// Guard enforces access locally: expiry, remaining traffic budgets and the
+// offline grace / offline budget policy. It works without the panel.
 type Guard struct {
-	mu          sync.Mutex
-	access      agentproto.Access
-	received    time.Time
-	used        map[string]int64
-	blocked     map[string]bool
-	OnChange    func(blocked map[string]bool)
-	LastContact func() time.Time
+	mu                 sync.Mutex
+	access             agentproto.Access
+	received           time.Time
+	used               map[string]int64
+	unacked            map[string]int64
+	blocked            map[string]bool
+	OnChange           func(blocked map[string]bool)
+	LastContact        func() time.Time
+	Connected          func() bool
+	OfflineBudgetDelay time.Duration
 }
 
 // NewGuard creates a guard.
 func NewGuard() *Guard {
-	return &Guard{used: map[string]int64{}, blocked: map[string]bool{}}
+	return &Guard{used: map[string]int64{}, unacked: map[string]int64{}, blocked: map[string]bool{}}
 }
 
 // SetAccess installs a new access state from the panel. Budgets are fresh
@@ -49,7 +54,30 @@ func (g *Guard) Account(items []agentproto.TrafficItem) {
 	g.mu.Lock()
 	for _, it := range items {
 		if it.Kind == agentproto.ItemIdentity {
-			g.used[it.ID] += it.Up + it.Down
+			delta := it.Up + it.Down
+			g.used[it.ID] += delta
+			g.unacked[it.ID] += delta
+		}
+	}
+	g.mu.Unlock()
+	g.Evaluate(time.Now())
+}
+
+// Acked credits traffic bytes acknowledged by the panel so only unacknowledged
+// traffic counts against Policy.OfflineBudgetBytes while offline.
+func (g *Guard) Acked(bytes map[string]int64) {
+	if len(bytes) == 0 {
+		return
+	}
+	g.mu.Lock()
+	for id, n := range bytes {
+		if n <= 0 {
+			continue
+		}
+		if g.unacked[id] <= n {
+			delete(g.unacked, id)
+		} else {
+			g.unacked[id] -= n
 		}
 	}
 	g.mu.Unlock()
@@ -93,12 +121,43 @@ func (g *Guard) offlineExpired(now time.Time) bool {
 	return d > grace
 }
 
+// OfflineBudgetActive reports whether the agent has been disconnected from the
+// panel long enough to enforce Policy.OfflineBudgetBytes.
+func (g *Guard) OfflineBudgetActive(now time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.offlineBudgetActiveLocked(now)
+}
+
+func (g *Guard) offlineBudgetActiveLocked(now time.Time) bool {
+	if g.Connected == nil || g.Connected() {
+		return false
+	}
+	delay := g.OfflineBudgetDelay
+	if delay <= 0 {
+		delay = defaultOfflineBudgetDelay
+	}
+	var last time.Time
+	if g.LastContact != nil {
+		last = g.LastContact()
+	}
+	if last.IsZero() {
+		last = g.received
+	}
+	if last.IsZero() {
+		return false
+	}
+	d := now.Sub(last)
+	return d >= delay
+}
+
 // Evaluate recomputes the blocked set and notifies on change.
 func (g *Guard) Evaluate(now time.Time) {
 	g.mu.Lock()
 	next := map[string]bool{}
 	if g.access.Policy.Enforce {
 		offline := g.offlineExpired(now)
+		offlineBudget := g.access.Policy.OfflineBudgetBytes > 0 && g.offlineBudgetActiveLocked(now)
 		for _, id := range g.access.Identities {
 			switch {
 			case offline:
@@ -109,6 +168,8 @@ func (g *Guard) Evaluate(now time.Time) {
 			case id.ExpireAt != nil && !now.Before(*id.ExpireAt):
 				next[id.Identity] = true
 			case id.BudgetBytes >= 0 && g.used[id.Identity] >= id.BudgetBytes:
+				next[id.Identity] = true
+			case offlineBudget && id.BudgetBytes >= 0 && g.unacked[id.Identity] >= g.access.Policy.OfflineBudgetBytes:
 				next[id.Identity] = true
 			}
 		}

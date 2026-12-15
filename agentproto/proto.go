@@ -454,13 +454,14 @@ type Identity struct {
 	UserID      string     `json:"user_id"`
 	NodeID      string     `json:"node_id"`
 	ExpireAt    *time.Time `json:"expire_at,omitempty"`
-	BudgetBytes int64      `json:"budget_bytes"` // -1 unlimited; raw bytes the agent may pass before re-authorisation
+	BudgetBytes int64      `json:"budget_bytes"` // -1 unlimited; remaining raw bytes the identity may use
 }
 
 // AccessPolicy is the offline authorisation policy.
 type AccessPolicy struct {
-	OfflineGraceSec int  `json:"offline_grace_sec"`
-	Enforce         bool `json:"enforce"`
+	OfflineGraceSec    int   `json:"offline_grace_sec"`
+	OfflineBudgetBytes int64 `json:"offline_budget_bytes,omitempty"` // max unacknowledged bytes per limited identity while offline (0 = no extra cap)
+	Enforce            bool  `json:"enforce"`
 }
 
 // Access is the access-control state (budgets change without revisions).
@@ -630,6 +631,7 @@ func (b *Bundle) ComputeDigest() string {
 	c := *b
 	c.Revision, c.Digest, c.GeneratedAt = 0, "", time.Time{}
 	c.Access.Version = 0
+	c.Access.Policy.OfflineBudgetBytes = 0
 	c.Access.Limits = AccessLimits{}
 	ids := make([]Identity, len(b.Access.Identities))
 	for i, id := range b.Access.Identities {

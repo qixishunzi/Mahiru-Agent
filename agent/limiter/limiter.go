@@ -133,26 +133,28 @@ type budget struct {
 
 // Limiter holds the limits and the live connection state.
 type Limiter struct {
-	mu       sync.Mutex
-	users    map[string]UserLimit
-	nodes    map[string]NodeLimit
-	ustate   map[string]*userState
-	nstate   map[string]*nodeState
-	blocked  atomic.Pointer[map[string]bool]
-	budgets  atomic.Pointer[map[string]*budget]
-	budMu    sync.Mutex // serialises SetBudgets
-	rec      atomic.Pointer[Recorder]
-	now      func() time.Time
-	live     sync.Map // *conn -> struct{}: open connections while monitoring is on
-	liveSeq  atomic.Uint64
-	ips      map[string]*ipCounter             // "<identity>|<client ip>": bytes since the last report
-	cluster  map[string]*clusterEntry          // user id -> the other servers (under mu)
-	usageAt  time.Time                         // the previous Usage
-	onlineAt time.Time                         // the previous OnlineUsers
-	seq      uint64                            // admission counter (under mu)
-	auto     map[string][]agentproto.AutoLimit // user id -> 自动限速 rules
-	autoSt   map[string]*autoUser              // user id -> rule state and active slowdown
-	autoAt   time.Time                         // the previous AutoTick
+	mu         sync.Mutex
+	users      map[string]UserLimit
+	nodes      map[string]NodeLimit
+	ustate     map[string]*userState
+	nstate     map[string]*nodeState
+	blocked    atomic.Pointer[map[string]bool]
+	budgets    atomic.Pointer[map[string]*budget]
+	offline    atomic.Bool  // true when the agent has been disconnected long enough to enforce offlineCap
+	offlineCap atomic.Int64 // max unacknowledged bytes per limited identity while offline (0 = none)
+	budMu      sync.Mutex   // serialises SetBudgets
+	rec        atomic.Pointer[Recorder]
+	now        func() time.Time
+	live       sync.Map // *conn -> struct{}: open connections while monitoring is on
+	liveSeq    atomic.Uint64
+	ips        map[string]*ipCounter             // "<identity>|<client ip>": bytes since the last report
+	cluster    map[string]*clusterEntry          // user id -> the other servers (under mu)
+	usageAt    time.Time                         // the previous Usage
+	onlineAt   time.Time                         // the previous OnlineUsers
+	seq        uint64                            // admission counter (under mu)
+	auto       map[string][]agentproto.AutoLimit // user id -> 自动限速 rules
+	autoSt     map[string]*autoUser              // user id -> rule state and active slowdown
+	autoAt     time.Time                         // the previous AutoTick
 }
 
 // ipCounter counts the bytes of one identity from one client IP.
@@ -392,6 +394,18 @@ func (l *Limiter) ReportedBytes(bytes map[string]int64) {
 	}
 }
 
+// SetOffline toggles whether offline budget caps apply to unacknowledged traffic.
+func (l *Limiter) SetOffline(offline bool) { l.offline.Store(offline) }
+
+// SetOfflineBudget sets the maximum unacknowledged bytes a limited identity
+// may pass while offline (<= 0 disables the extra offline cap).
+func (l *Limiter) SetOfflineBudget(maxBytes int64) {
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	l.offlineCap.Store(maxBytes)
+}
+
 func (l *Limiter) budgetOf(identity string) *budget {
 	if m := l.budgets.Load(); m != nil {
 		return (*m)[identity]
@@ -399,13 +413,41 @@ func (l *Limiter) budgetOf(identity string) *budget {
 	return nil
 }
 
-// spend takes n bytes from a budget; false once it is used up.
-func (b *budget) spend(n int32) bool {
+func (l *Limiter) budgetExhausted(identity string) bool {
+	bud := l.budgetOf(identity)
+	if bud == nil || bud.unlimited.Load() {
+		return false
+	}
+	if bud.left.Load() <= 0 {
+		return true
+	}
+	if l.offline.Load() {
+		if capBytes := l.offlineCap.Load(); capBytes > 0 && bud.unreported.Load() >= capBytes {
+			return true
+		}
+	}
+	return false
+}
+
+func (l *Limiter) spendBudget(identity string, n int32) bool {
+	return l.budgetOf(identity).spend(n, l.offline.Load(), l.offlineCap.Load())
+}
+
+// spend takes n bytes from a budget; false once the remaining allowance is
+// exhausted or (while offline) unacknowledged bytes exceed offlineCap.
+func (b *budget) spend(n int32, offline bool, offlineCap int64) bool {
 	if b == nil || b.unlimited.Load() {
 		return true
 	}
-	b.unreported.Add(int64(n))
-	return b.left.Add(-int64(n)) >= 0
+	unrep := b.unreported.Add(int64(n))
+	left := b.left.Add(-int64(n))
+	if left < 0 {
+		return false
+	}
+	if offline && offlineCap > 0 && unrep > offlineCap {
+		return false
+	}
+	return true
 }
 
 // ParseIdentity splits a user identity "u.<user>.<node>".
@@ -427,9 +469,8 @@ func (l *Limiter) Admit(ctx context.Context, in *session.Inbound) (dispatcher.Sh
 	if l.isBlocked(identity) {
 		return nil, ErrBlocked
 	}
-	bud := l.budgetOf(identity)
-	if bud != nil && !bud.unlimited.Load() && bud.left.Load() <= 0 {
-		return nil, ErrBlocked // traffic used up
+	if l.budgetExhausted(identity) {
+		return nil, ErrBlocked // traffic used up or offline budget reached
 	}
 	initRoute := initialRoute(ctx, in)
 	uid, nid, ok := ParseIdentity(identity)
@@ -651,7 +692,7 @@ func (c *conn) cutErr() error {
 }
 
 func (c *conn) Uplink(n int32) error {
-	if c.l.isBlocked(c.identity) || !c.l.budgetOf(c.identity).spend(n) {
+	if c.l.isBlocked(c.identity) || !c.l.spendBudget(c.identity, n) {
 		if c.sCancel != nil {
 			c.sCancel()
 		}
@@ -688,7 +729,7 @@ func (c *conn) Uplink(n int32) error {
 }
 
 func (c *conn) Downlink(n int32) error {
-	if c.l.isBlocked(c.identity) || !c.l.budgetOf(c.identity).spend(n) {
+	if c.l.isBlocked(c.identity) || !c.l.spendBudget(c.identity, n) {
 		if c.sCancel != nil {
 			c.sCancel()
 		}

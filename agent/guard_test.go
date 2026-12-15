@@ -77,3 +77,64 @@ func TestRenderCoreRemovesBlockedIdentities(t *testing.T) {
 		t.Fatal("xray error log must go to a file in the data dir")
 	}
 }
+
+func TestGuardOfflineBudgetAppliesOnlyWhenOffline(t *testing.T) {
+	g := NewGuard()
+	connected := true
+	last := time.Now()
+	g.Connected = func() bool { return connected }
+	g.LastContact = func() time.Time { return last }
+	g.OfflineBudgetDelay = 30 * time.Second
+
+	g.SetAccess(agentproto.Access{
+		Policy: agentproto.AccessPolicy{
+			Enforce:            true,
+			OfflineGraceSec:    3600,
+			OfflineBudgetBytes: 1000,
+		},
+		Identities: []agentproto.Identity{
+			{Identity: "u.a.n", BudgetBytes: 10000},
+			{Identity: "u.admin.n", BudgetBytes: -1},
+		},
+	})
+
+	// Online: downloading 3000 bytes (> 1000 OfflineBudgetBytes, < 10000 BudgetBytes) must NOT block.
+	g.Account([]agentproto.TrafficItem{{Kind: agentproto.ItemIdentity, ID: "u.a.n", Down: 3000}})
+	if g.Blocked()["u.a.n"] {
+		t.Fatal("online user was falsely blocked by OfflineBudgetBytes")
+	}
+
+	// Brief disconnect (< 30s delay): still does NOT trigger offline budget cutoff.
+	connected = false
+	last = time.Now().Add(-10 * time.Second)
+	g.Evaluate(time.Now())
+	if g.Blocked()["u.a.n"] {
+		t.Fatal("brief disconnect falsely triggered OfflineBudgetBytes")
+	}
+
+	// Panel acknowledges earlier 3000 bytes, then agent stays offline past delay and spends 1000 unacked bytes.
+	g.Acked(map[string]int64{"u.a.n": 3000})
+	last = time.Now().Add(-60 * time.Second)
+	g.Evaluate(time.Now())
+	if g.Blocked()["u.a.n"] {
+		t.Fatal("acked bytes must not count toward OfflineBudgetBytes")
+	}
+	g.Account([]agentproto.TrafficItem{
+		{Kind: agentproto.ItemIdentity, ID: "u.a.n", Down: 1000},
+		{Kind: agentproto.ItemIdentity, ID: "u.admin.n", Down: 5000},
+	})
+	if !g.Blocked()["u.a.n"] {
+		t.Fatal("limited user exceeding OfflineBudgetBytes while offline must be blocked")
+	}
+	if g.Blocked()["u.admin.n"] {
+		t.Fatal("unlimited identity must not be blocked by OfflineBudgetBytes")
+	}
+
+	// Reconnected: immediately unblocks.
+	connected = true
+	last = time.Now()
+	g.Evaluate(time.Now())
+	if g.Blocked()["u.a.n"] {
+		t.Fatal("reconnected user must unblock")
+	}
+}

@@ -84,6 +84,7 @@ func New(cfg *Config, logs *lineBuffer) (*Agent, error) {
 	a.applier.Geo = conn.FetchGeo
 	a.tasks = newTaskRunner(a)
 	a.guard.LastContact = conn.LastContact
+	a.guard.Connected = conn.Connected
 	a.guard.OnChange = func(blocked map[string]bool) {
 		slog.Info("access restrictions changed", "blocked", len(blocked))
 		a.lim.SetBlocked(blocked) // live connections stop at once
@@ -139,7 +140,9 @@ func (a *Agent) Run(ctx context.Context) error {
 		}, a.flushSpool},
 		// expiry ends connections within a second (a cheap pass over the identities)
 		{func() time.Duration { return time.Second }, func(ctx context.Context) {
-			a.guard.Evaluate(time.Now())
+			now := time.Now()
+			a.lim.SetOffline(a.guard.OfflineBudgetActive(now))
+			a.guard.Evaluate(now)
 			a.lim.ExpireCluster()
 			a.lim.AutoTick()
 		}},
@@ -179,8 +182,11 @@ func (a *Agent) applyLimits(acc agentproto.Access) {
 	// only when traffic is collected)
 	if !acc.Policy.Enforce {
 		a.lim.SetBudgets(nil)
+		a.lim.SetOfflineBudget(0)
 		return
 	}
+	a.lim.SetOfflineBudget(acc.Policy.OfflineBudgetBytes)
+	a.lim.SetOffline(a.guard.OfflineBudgetActive(time.Now()))
 	budgets := make(map[string]int64, len(acc.Identities))
 	for _, id := range acc.Identities {
 		budgets[id.Identity] = id.BudgetBytes
@@ -463,6 +469,7 @@ func (a *Agent) ackBatch(batchID string) {
 	}
 	if len(reported) > 0 {
 		a.lim.ReportedBytes(reported)
+		a.guard.Acked(reported)
 	}
 }
 
