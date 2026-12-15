@@ -80,7 +80,7 @@ func (r *rule) udpLoop(ln *net.UDPConn, offset int) {
 	for {
 		n, src, err := ln.ReadFromUDP(buf)
 		if err != nil {
-			if r.ctx.Err() != nil || isClosed(err) {
+			if r.listenCtx.Err() != nil || isClosed(err) {
 				return
 			}
 			continue
@@ -96,7 +96,7 @@ func (r *rule) udpLoop(ln *net.UDPConn, offset int) {
 				mu.Unlock()
 				continue
 			}
-			t := r.lbs[0].Pick(key)
+			t := r.lbs[0].PickOrFallback(key)
 			if t == nil {
 				mu.Unlock()
 				continue
@@ -111,6 +111,9 @@ func (r *rule) udpLoop(ln *net.UDPConn, offset int) {
 				t.Report(false, 0, r.healthCfg())
 				mu.Unlock()
 				continue
+			}
+			if !r.spec.HealthCheck.Enabled {
+				t.Report(true, 0, r.healthCfg())
 			}
 			s = &udpSession{upstream: up, target: t, last: time.Now()}
 			sessions[key] = s
@@ -131,8 +134,14 @@ func (r *rule) udpLoop(ln *net.UDPConn, offset int) {
 						return
 					}
 					if r.downLim != nil {
-						if waitN(r.ctx, r.downLim, m) != nil {
-							return
+						wctx, wcancel := context.WithTimeout(r.ctx, 2*time.Second)
+						werr := waitN(wctx, r.downLim, m)
+						wcancel()
+						if werr != nil {
+							if r.ctx.Err() != nil {
+								return
+							}
+							continue
 						}
 					}
 					if _, err := ln.WriteToUDP(rb[:m], client); err != nil {
@@ -150,8 +159,16 @@ func (r *rule) udpLoop(ln *net.UDPConn, offset int) {
 			}(s, src, key)
 		}
 		mu.Unlock()
-		if r.upLim != nil && waitN(r.ctx, r.upLim, n) != nil {
-			return
+		if r.upLim != nil {
+			wctx, wcancel := context.WithTimeout(r.listenCtx, 2*time.Second)
+			werr := waitN(wctx, r.upLim, n)
+			wcancel()
+			if werr != nil {
+				if r.listenCtx.Err() != nil || r.ctx.Err() != nil {
+					return
+				}
+				continue
+			}
 		}
 		if _, err := s.upstream.Write(buf[:n]); err == nil {
 			r.up.Add(int64(n))
@@ -167,7 +184,12 @@ func (r *rule) udpLoop(ln *net.UDPConn, offset int) {
 
 func (r *rule) healthCfg() balancer.HealthConfig {
 	hc := r.spec.HealthCheck
-	return balancer.HealthConfig{Rise: hc.Rise, Fall: hc.Fall, Cooldown: time.Duration(hc.CooldownSec) * time.Second}
+	return balancer.HealthConfig{
+		Rise:     hc.Rise,
+		Fall:     hc.Fall,
+		Cooldown: time.Duration(hc.CooldownSec) * time.Second,
+		Passive:  !hc.Enabled,
+	}
 }
 
 // healthLoop actively probes targets.
@@ -217,7 +239,7 @@ func (r *rule) healthLoop() {
 	defer t.Stop()
 	for {
 		select {
-		case <-r.ctx.Done():
+		case <-r.listenCtx.Done():
 			return
 		case <-t.C:
 			probe()
@@ -228,7 +250,7 @@ func (r *rule) healthLoop() {
 // probe performs a real connection check of the configured kind.
 func (r *rule) probe(addr string, timeout time.Duration) error {
 	hc := r.spec.HealthCheck
-	ctx, cancel := context.WithTimeout(r.ctx, timeout)
+	ctx, cancel := context.WithTimeout(r.listenCtx, timeout)
 	defer cancel()
 	switch hc.Kind {
 	case "", "tcp":

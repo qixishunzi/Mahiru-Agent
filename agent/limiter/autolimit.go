@@ -1,6 +1,7 @@
 package limiter
 
 import (
+	"math"
 	"time"
 
 	"github.com/qixishunzi/Mahiru-Agent/agentproto"
@@ -118,7 +119,15 @@ func (l *Limiter) AutoTick() {
 		if !au.until.IsZero() {
 			continue // slowed down: judged again once it is over
 		}
-		rate := max(m.up, m.down) * 8 * int64(time.Second) / int64(elapsed)
+		var rate int64
+		if secs := elapsed.Seconds(); secs > 0 {
+			r := float64(max(m.up, m.down)) * 8.0 / secs
+			if r >= float64(math.MaxInt64) {
+				rate = math.MaxInt64
+			} else {
+				rate = int64(r)
+			}
+		}
 		var capBps int64
 		var until time.Time
 		for i, r := range rules {

@@ -1,11 +1,12 @@
 package agent
 
 import (
-	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/qixishunzi/Mahiru-Agent/agentproto"
@@ -13,9 +14,10 @@ import (
 
 // RenderCore produces the configuration the embedded Xray runs: placeholders
 // are substituted, Xray's error log goes to a file the agent can tail, and
-// blocked identities are removed from inbound user lists and from
-// user-matching routing rules (a rule whose user list becomes empty is
-// dropped so it can never turn into a match-all rule).
+// blocked identities are removed from inbound user lists. Routing rules are
+// intentionally left untouched so blocking/unblocking users preserves the
+// Xray skeleton hash and applies via hot syncUsers instead of a full restart
+// (blocked identities are already rejected at admission by Limiter).
 // dnsStatus is the server's resolver (DNSEnv.Status), used in DNS auto mode.
 func RenderCore(cc agentproto.CoreConfig, certDir, dataDir string, blocked map[string]bool, dnsStatus string) ([]byte, error) {
 	raw := string(cc.Config)
@@ -77,31 +79,26 @@ func filterList(v any, blocked map[string]bool) ([]any, bool) {
 	return out, true
 }
 
-func filterStrings(v any, blocked map[string]bool) ([]any, bool, bool) {
-	l, ok := v.([]any)
-	if !ok {
-		return nil, false, false
-	}
-	out := make([]any, 0, len(l))
-	changed := false
-	for _, e := range l {
-		if s, ok := e.(string); ok && blocked[s] {
-			changed = true
-			continue
+func deterministicBytes(seed string, n int) []byte {
+	out := make([]byte, 0, n)
+	for i := 0; len(out) < n; i++ {
+		sum := sha256.Sum256([]byte(seed + ":" + strconv.Itoa(i)))
+		need := n - len(out)
+		if need > len(sum) {
+			need = len(sum)
 		}
-		out = append(out, e)
+		out = append(out, sum[:need]...)
 	}
-	return out, true, changed
+	return out
 }
 
-func dummyAccount() map[string]any {
-	b := make([]byte, 16)
-	_, _ = rand.Read(b)
-	randHex := hex.EncodeToString(b)
-	return map[string]any{"user": "__mahiru_blocked_" + randHex, "pass": randHex}
+func dummyAccount(tag string) map[string]any {
+	b := deterministicBytes("mahiru-blocked-account:"+tag, 16)
+	h := hex.EncodeToString(b)
+	return map[string]any{"user": "__mahiru_blocked_" + h, "pass": h}
 }
 
-func dummySSUser(settings map[string]any, first any) map[string]any {
+func dummySSUser(tag string, settings map[string]any, first any) map[string]any {
 	method, _ := settings["method"].(string)
 	keyLen := 32
 	if strings.EqualFold(method, "2022-blake3-aes-128-gcm") {
@@ -118,8 +115,7 @@ func dummySSUser(settings map[string]any, first any) map[string]any {
 			}
 		}
 	}
-	raw := make([]byte, keyLen)
-	_, _ = rand.Read(raw)
+	raw := deterministicBytes("mahiru-blocked-ss:"+tag+":"+strings.ToLower(method)+":"+strconv.Itoa(keyLen), keyLen)
 	out := map[string]any{
 		"email":    "u.__mahiru_blocked__",
 		"password": base64.StdEncoding.EncodeToString(raw),
@@ -137,6 +133,7 @@ func filterIdentities(cfg map[string]any, blocked map[string]bool) {
 			if !ok {
 				continue
 			}
+			tag, _ := m["tag"].(string)
 			proto, _ := m["protocol"].(string)
 			if s, ok := m["settings"].(map[string]any); ok {
 				if orig, ok := s["clients"].([]any); ok {
@@ -145,7 +142,7 @@ func filterIdentities(cfg map[string]any, blocked map[string]bool) {
 						method, _ := s["method"].(string)
 						pw, _ := s["password"].(string)
 						if strings.HasPrefix(strings.ToLower(method), "2022-") || pw != "" {
-							l = []any{dummySSUser(s, orig[0])}
+							l = []any{dummySSUser(tag, s, orig[0])}
 						}
 					}
 					s["clients"] = l
@@ -155,9 +152,9 @@ func filterIdentities(cfg map[string]any, blocked map[string]bool) {
 					if len(orig) > 0 && len(l) == 0 {
 						switch proto {
 						case "shadowsocks":
-							l = []any{dummySSUser(s, orig[0])}
+							l = []any{dummySSUser(tag, s, orig[0])}
 						case "http", "socks":
-							l = []any{dummyAccount()}
+							l = []any{dummyAccount(tag)}
 						}
 					}
 					s["users"] = l
@@ -165,32 +162,11 @@ func filterIdentities(cfg map[string]any, blocked map[string]bool) {
 				if orig, ok := s["accounts"].([]any); ok {
 					l, _ := filterList(orig, blocked)
 					if len(orig) > 0 && len(l) == 0 {
-						l = []any{dummyAccount()}
+						l = []any{dummyAccount(tag)}
 					}
 					s["accounts"] = l
 				}
 			}
-		}
-	}
-	// routing rules
-	if r, ok := cfg["routing"].(map[string]any); ok {
-		if rules, ok := r["rules"].([]any); ok {
-			var kept []any
-			for _, rule := range rules {
-				m, ok := rule.(map[string]any)
-				if !ok {
-					kept = append(kept, rule)
-					continue
-				}
-				if l, ok, changed := filterStrings(m["user"], blocked); ok && changed {
-					if len(l) == 0 {
-						continue
-					}
-					m["user"] = l
-				}
-				kept = append(kept, m)
-			}
-			r["rules"] = kept
 		}
 	}
 }

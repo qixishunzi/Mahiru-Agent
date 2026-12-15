@@ -40,14 +40,19 @@ type Applier struct {
 	// Geo fetches geo databases from the panel (nil: only local files).
 	Geo GeoFetch
 
-	actMu           sync.Mutex // serialises Apply, Restore, Reblock, StopCore, StartCore, RestartCore, SetDNSEnv
+	actMu           sync.Mutex // serialises Apply, Restore, Reblock, StopCore, StartCore, RestartCore, SetDNSEnv, CheckDNSEnv
+	accessMu        sync.Mutex // serialises ApplyAccess with Apply/Restore access updates & current.json persistence
 	mu              sync.Mutex
 	current         *agentproto.Bundle
+	liveAccess      agentproto.Access
+	hasLiveAccess   bool
+	accessVersion   int64
 	certSig         string // certificate versions the running core was started with
 	coreID          string
 	geo             geoCache
 	stopped         bool              // Xray stopped from the panel (persisted in state/core-stopped)
 	dnsEnv          agentproto.DNSEnv // last check of the server's resolver
+	dnsFailStreak   int               // consecutive periodic non-normal DNS checks while currently normal
 	suppressReblock atomic.Bool
 	hasLastBlocked  bool
 	lastBlocked     map[string]bool
@@ -58,9 +63,65 @@ type Applier struct {
 func (a *Applier) ReblockSuppressed() bool { return a.suppressReblock.Load() }
 
 func (a *Applier) setAccessSuppressed(acc agentproto.Access) {
+	a.mu.Lock()
+	if a.hasLiveAccess && a.accessVersion > 0 && acc.Version < a.accessVersion {
+		a.mu.Unlock()
+		return
+	}
+	a.mu.Unlock()
 	a.suppressReblock.Store(true)
 	defer a.suppressReblock.Store(false)
 	a.setAccess(acc)
+}
+
+// reconcileAccessLocked compares an incoming Access against the newest live
+// Access version seen so far. When isBundle is true, any bundle Access with
+// Version < accessVersion is treated as stale and the live Access is preserved.
+func (a *Applier) reconcileAccessLocked(acc agentproto.Access, isBundle bool) (agentproto.Access, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.hasLiveAccess && a.accessVersion > 0 {
+		if isBundle {
+			if acc.Version < a.accessVersion {
+				return a.liveAccess, false
+			}
+		} else if acc.Version > 0 && acc.Version < a.accessVersion {
+			return a.liveAccess, false
+		}
+	}
+	a.liveAccess = acc
+	a.hasLiveAccess = true
+	if acc.Version > 0 {
+		a.accessVersion = acc.Version
+	}
+	return acc, true
+}
+
+// ApplyAccess installs a live Access update from the panel (TypeAccess),
+// enforcing monotonic Access.Version, coordinating with Apply/Restore so a
+// concurrent desired-state apply cannot clobber a newer update, and persisting
+// current.json atomically so agent restarts never reload stale budgets.
+func (a *Applier) ApplyAccess(ctx context.Context, acc agentproto.Access) bool {
+	a.accessMu.Lock()
+	defer a.accessMu.Unlock()
+	eff, accepted := a.reconcileAccessLocked(acc, false)
+	if !accepted {
+		return false
+	}
+	var toPersist *agentproto.Bundle
+	a.mu.Lock()
+	if a.current != nil {
+		cp := *a.current
+		cp.Access = eff
+		a.current = &cp
+		toPersist = &cp
+	}
+	a.mu.Unlock()
+	if toPersist != nil {
+		a.persist(toPersist)
+	}
+	a.setAccess(eff)
+	return true
 }
 
 func copySet(m map[string]bool) map[string]bool {
@@ -153,7 +214,30 @@ func (a *Applier) DNSEnv() agentproto.DNSEnv {
 func (a *Applier) SetDNSEnv(ctx context.Context, env agentproto.DNSEnv) {
 	a.actMu.Lock()
 	defer a.actMu.Unlock()
+	a.applyDNSEnvLocked(ctx, env, false)
+}
+
+// CheckDNSEnv records a periodic DNS check. Downgrading from DNSNormal to a
+// non-normal status requires 2 consecutive failed checks so a transient resolver
+// hiccup does not trigger a full Xray restart.
+func (a *Applier) CheckDNSEnv(ctx context.Context, env agentproto.DNSEnv) {
+	a.actMu.Lock()
+	defer a.actMu.Unlock()
+	a.applyDNSEnvLocked(ctx, env, true)
+}
+
+func (a *Applier) applyDNSEnvLocked(ctx context.Context, env agentproto.DNSEnv, periodic bool) {
 	a.mu.Lock()
+	if periodic && a.dnsEnv.Status == agentproto.DNSNormal && env.Status != agentproto.DNSNormal {
+		a.dnsFailStreak++
+		streak := a.dnsFailStreak
+		if streak < 2 {
+			a.mu.Unlock()
+			slog.Warn("transient server DNS check failed; waiting for confirmation", "status", env.Status, "streak", streak)
+			return
+		}
+	}
+	a.dnsFailStreak = 0
 	changed := env.Status != a.dnsEnv.Status
 	a.dnsEnv = env
 	cur := a.current
@@ -221,14 +305,22 @@ func (a *Applier) Restore(ctx context.Context) error {
 	if err := json.Unmarshal(raw, &b); err != nil {
 		return err
 	}
+	a.accessMu.Lock()
+	effAcc, accepted := a.reconcileAccessLocked(b.Access, true)
+	b.Access = effAcc
 	a.mu.Lock()
 	a.current = &b
 	a.mu.Unlock()
-	a.setAccessSuppressed(b.Access)
+	if accepted {
+		a.setAccessSuppressed(effAcc)
+	}
+	a.accessMu.Unlock()
 	if err := a.activate(ctx, &b, nil); err != nil {
+		a.accessMu.Lock()
 		a.mu.Lock()
 		a.current = nil
 		a.mu.Unlock()
+		a.accessMu.Unlock()
 		return fmt.Errorf("restore revision %d: %w", b.Revision, err)
 	}
 	slog.Info("restored last applied configuration", "revision", b.Revision)
@@ -249,14 +341,19 @@ func (a *Applier) Apply(ctx context.Context, b *agentproto.Bundle) agentproto.St
 	a.mu.Unlock()
 	if prev != nil && prev.Digest == b.Digest {
 		// same configuration under a new revision number
+		a.accessMu.Lock()
+		effAcc, accepted := a.reconcileAccessLocked(b.Access, true)
 		a.mu.Lock()
-		cp := *prev
+		cp := *a.current
 		cp.Revision = b.Revision
-		cp.Access = b.Access
+		cp.Access = effAcc
 		a.current = &cp
 		a.mu.Unlock()
 		a.persist(&cp)
-		a.setAccessSuppressed(b.Access)
+		if accepted {
+			a.setAccessSuppressed(effAcc)
+		}
+		a.accessMu.Unlock()
 		if a.Guard != nil && a.needsReblockLocked(a.Guard.Blocked()) {
 			if err := a.activate(ctx, &cp, nil); err != nil {
 				slog.Error("re-applying access restrictions failed", "err", err)
@@ -283,19 +380,37 @@ func (a *Applier) Apply(ctx context.Context, b *agentproto.Bundle) agentproto.St
 		a.snapshot(prev)
 	}
 	// 4. apply + 5. verify
-	a.mu.Lock()
-	a.current = b
-	a.mu.Unlock()
-	a.setAccessSuppressed(b.Access)
-	if err := a.activate(ctx, b, prev); err != nil {
+	a.accessMu.Lock()
+	effAcc, accepted := a.reconcileAccessLocked(b.Access, true)
+	next := *b
+	next.Access = effAcc
+	if accepted {
+		a.setAccessSuppressed(effAcc)
+	}
+	a.accessMu.Unlock()
+	if err := a.activate(ctx, &next, prev); err != nil {
 		slog.Error("apply failed; rolling back", "revision", b.Revision, "err", err)
 		rep.Status, rep.Stage, rep.Error = agentproto.StatusRolledBack, "apply", err.Error()
-		a.mu.Lock()
-		a.current = prev
-		a.mu.Unlock()
 		if prev != nil {
-			a.setAccessSuppressed(prev.Access)
-			if rerr := a.activate(ctx, prev, b); rerr != nil {
+			a.accessMu.Lock()
+			rb := *prev
+			a.mu.Lock()
+			if a.hasLiveAccess && a.accessVersion > 0 && rb.Access.Version < a.accessVersion {
+				rb.Access = a.liveAccess
+				a.current = &rb
+				a.mu.Unlock()
+			} else {
+				a.liveAccess = rb.Access
+				a.hasLiveAccess = true
+				if rb.Access.Version > 0 {
+					a.accessVersion = rb.Access.Version
+				}
+				a.current = &rb
+				a.mu.Unlock()
+				a.setAccessSuppressed(rb.Access)
+			}
+			a.accessMu.Unlock()
+			if rerr := a.activate(ctx, &rb, &next); rerr != nil {
 				rep.Status = agentproto.StatusFailed
 				rep.Error += "; rollback failed: " + rerr.Error()
 			}
@@ -306,7 +421,15 @@ func (a *Applier) Apply(ctx context.Context, b *agentproto.Bundle) agentproto.St
 		}
 		return rep
 	}
-	a.persist(b)
+	a.accessMu.Lock()
+	a.mu.Lock()
+	if a.hasLiveAccess {
+		next.Access = a.liveAccess
+	}
+	a.current = &next
+	a.mu.Unlock()
+	a.persist(&next)
+	a.accessMu.Unlock()
 	rep.Status = agentproto.StatusApplied
 	return rep
 }

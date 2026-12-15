@@ -29,6 +29,16 @@ func stubLookup(t *testing.T, answers map[string][]string) {
 }
 
 func TestDetectDNS(t *testing.T) {
+	oldProbe := probeDoH
+	oldDoH := orderedDirectDoH()
+	t.Cleanup(func() {
+		probeDoH = oldProbe
+		dohMu.Lock()
+		directDoH = oldDoH
+		dohMu.Unlock()
+	})
+	probeDoH = func(_ context.Context, _ string) error { return nil }
+
 	stubLookup(t, map[string][]string{"www.apple.com": {"17.253.144.10"}, "dns.google": {"8.8.8.8"}})
 	if env := DetectDNS(time.Second); env.Status != agentproto.DNSNormal || len(env.SampleIPs) != 2 {
 		t.Fatalf("normal: %+v", env)

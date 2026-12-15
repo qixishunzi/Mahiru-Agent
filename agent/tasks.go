@@ -186,7 +186,7 @@ func (t *TaskRunner) exec(ctx context.Context, task agentproto.Task, progress fu
 	case agentproto.TaskCoreStop:
 		return nil, t.A.applier.StopCore()
 	case agentproto.TaskDNSDetect:
-		env := DetectDNS(3 * time.Second)
+		env := DetectDNS(DNSDetectTimeout)
 		t.A.applier.SetDNSEnv(ctx, env)
 		return map[string]any{"status": env.Status, "sample_ips": env.SampleIPs}, nil
 	case agentproto.TaskServiceReload:

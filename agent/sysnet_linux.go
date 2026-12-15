@@ -5,6 +5,9 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -29,6 +32,17 @@ type LinuxSystem struct {
 	NginxStreamDir string
 	mu             sync.Mutex
 	lastNginx      map[string]string
+	lastPortHops   string
+	hasPortHops    bool
+	lastNftFwd     string
+	hasNftFwd      bool
+	lastWG         string
+	hasWG          bool
+}
+
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
 }
 
 // NewSystem returns the Linux system applier.
@@ -54,17 +68,20 @@ func have(bin string) bool { _, err := exec.LookPath(bin); return err == nil }
 
 // ApplyPortHops redirects UDP port ranges to the inbound port (Hysteria2).
 func (s *LinuxSystem) ApplyPortHops(hops []agentproto.PortHop) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if len(hops) == 0 {
+		if s.hasPortHops && s.lastPortHops == "empty" {
+			return nil
+		}
 		if have("nft") {
 			run("nft", nil, "delete", "table", "inet", "mahiru_hop")
 		}
+		s.lastPortHops, s.hasPortHops = "empty", true
 		return nil
 	}
 	if err := validatePortHops(hops); err != nil {
 		return err
-	}
-	if !have("nft") {
-		return errors.New("nftables (nft) is required for port hopping")
 	}
 	var b strings.Builder
 	b.WriteString("table inet mahiru_hop\ndelete table inet mahiru_hop\ntable inet mahiru_hop {\n chain prerouting {\n  type nat hook prerouting priority dstnat; policy accept;\n")
@@ -72,8 +89,21 @@ func (s *LinuxSystem) ApplyPortHops(hops []agentproto.PortHop) error {
 		fmt.Fprintf(&b, "  udp dport %d-%d redirect to :%d comment \"%s\"\n", h.FromPort, h.ToPort, h.Target, sanitize(h.ID))
 	}
 	b.WriteString(" }\n}\n")
-	_, err := run("nft", []byte(b.String()), "-f", "-")
-	return err
+	script := b.String()
+	dig := sha256Hex(script)
+	if s.hasPortHops && s.lastPortHops == dig {
+		return nil
+	}
+	if !have("nft") {
+		s.hasPortHops, s.lastPortHops = false, ""
+		return errors.New("nftables (nft) is required for port hopping")
+	}
+	if _, err := run("nft", []byte(script), "-f", "-"); err != nil {
+		s.hasPortHops, s.lastPortHops = false, ""
+		return err
+	}
+	s.lastPortHops, s.hasPortHops = dig, true
+	return nil
 }
 
 func sanitize(s string) string {
@@ -88,18 +118,29 @@ func sanitize(s string) string {
 // ApplyNftForward installs kernel DNAT forwarding for rules using the
 // nftables engine (no rate limits / health checks: rejected at validation).
 func (s *LinuxSystem) ApplyNftForward(rules []agentproto.ForwardRule) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if len(rules) == 0 {
+		if s.hasNftFwd && s.lastNftFwd == "empty" {
+			return nil
+		}
 		if have("nft") {
 			run("nft", nil, "delete", "table", "ip", "mahiru_fwd")
 			run("nft", nil, "delete", "table", "ip6", "mahiru_fwd")
 		}
+		s.lastNftFwd, s.hasNftFwd = "empty", true
 		return nil
 	}
 	ip4Script, ip6Script, err := buildNftForwardScripts(rules)
 	if err != nil {
 		return err
 	}
+	dig := sha256Hex(ip4Script + "\x00" + ip6Script)
+	if s.hasNftFwd && s.lastNftFwd == dig {
+		return nil
+	}
 	if !have("nft") {
+		s.hasNftFwd, s.lastNftFwd = false, ""
 		return errors.New("nftables (nft) is not installed")
 	}
 	os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1"), 0o644)
@@ -116,18 +157,43 @@ func (s *LinuxSystem) ApplyNftForward(rules []agentproto.ForwardRule) error {
 			continue
 		}
 		if _, err := run("nft", []byte(f.script), "-f", "-"); err != nil {
+			s.hasNftFwd, s.lastNftFwd = false, ""
 			return err
 		}
 	}
+	s.lastNftFwd, s.hasNftFwd = dig, true
 	return nil
 }
 
 // ApplyWireGuard reconciles interfaces named mh*.
 func (s *LinuxSystem) ApplyWireGuard(ifs []agentproto.WGInterface) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	plans, err := planWireGuardInterfaces(ifs)
 	if err != nil {
 		return err
 	}
+	var dig string
+	if len(plans) == 0 {
+		dig = "empty"
+	} else {
+		sorted := make([]agentproto.WGInterface, len(plans))
+		for i, p := range plans {
+			sorted[i] = p.iface
+		}
+		sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
+		raw, _ := json.Marshal(sorted)
+		dig = sha256Hex(string(raw))
+	}
+	if s.hasWG && s.lastWG == dig {
+		return nil
+	}
+	applied := false
+	defer func() {
+		if !applied {
+			s.hasWG, s.lastWG = false, ""
+		}
+	}()
 	want := make(map[string]wgPlan, len(plans))
 	for _, p := range plans {
 		want[p.iface.Name] = p
@@ -154,6 +220,7 @@ func (s *LinuxSystem) ApplyWireGuard(ifs []agentproto.WGInterface) error {
 		}
 	}
 	if len(want) == 0 {
+		s.lastWG, s.hasWG, applied = dig, true, true
 		return nil
 	}
 	if !have("wg") && have("ip") {
@@ -246,6 +313,7 @@ func (s *LinuxSystem) ApplyWireGuard(ifs []agentproto.WGInterface) error {
 			}
 		}
 	}
+	s.lastWG, s.hasWG, applied = dig, true, true
 	return nil
 }
 

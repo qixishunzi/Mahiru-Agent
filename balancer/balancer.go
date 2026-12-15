@@ -34,6 +34,10 @@ const (
 var Strategies = []string{RoundRobin, WeightedRoundRobin, Random, WeightedRandom, LeastConn, LowestLatency, Failover,
 	ConsistentHash, SourceHash, MostRemainTraffic, MostRemainBW, ResetCycle, Score}
 
+const defaultPassiveCooldown = 30 * time.Second
+
+var failSeq atomic.Uint64
+
 // Target is one upstream.
 type Target struct {
 	Addr   string
@@ -48,7 +52,10 @@ type Target struct {
 	healthy       bool
 	fails, succs  int
 	cooldownUntil time.Time
-	currentWeight int // smooth WRR state
+	downUntil     time.Time // passive failure cooldown: eligible for retry once expired
+	lastFail      time.Time // most recent failure time (for all-unhealthy fallback)
+	lastFailSeq   uint64    // monotonic tie-breaker for lastFail
+	currentWeight int       // smooth WRR state
 	totalChecks   int
 	okChecks      int
 }
@@ -65,7 +72,20 @@ func NewTarget(addr string, weight int, backup bool) *Target {
 func (t *Target) Healthy() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.healthy && time.Now().After(t.cooldownUntil)
+	now := time.Now()
+	if !t.healthy {
+		if !t.downUntil.IsZero() && !now.Before(t.downUntil) {
+			return true
+		}
+		return false
+	}
+	return now.After(t.cooldownUntil)
+}
+
+func (t *Target) lastFailure() (time.Time, uint64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.lastFail, t.lastFailSeq
 }
 
 // Active returns active connections.
@@ -96,6 +116,10 @@ type HealthConfig struct {
 	Rise     int
 	Fall     int
 	Cooldown time.Duration
+	// Passive indicates there is no active health-check loop; when Fall is
+	// tripped, the target cools down until downUntil (default 30s) and then
+	// automatically becomes eligible for retry instead of staying blackholed.
+	Passive bool
 }
 
 // Report feeds a probe result. Returns true when the health state changed.
@@ -118,6 +142,7 @@ func (t *Target) Report(ok bool, latency time.Duration, cfg HealthConfig) bool {
 		t.okChecks++
 		t.succs++
 		t.fails = 0
+		t.downUntil = time.Time{}
 		ms := latency.Milliseconds()
 		if ms <= 0 {
 			ms = 1
@@ -127,17 +152,29 @@ func (t *Target) Report(ok bool, latency time.Duration, cfg HealthConfig) bool {
 		} else {
 			t.latency.Store((old*7 + ms*3) / 10)
 		}
-		if !t.healthy && t.succs >= cfg.Rise {
+		if !t.healthy && (cfg.Passive || t.succs >= cfg.Rise) {
 			t.healthy = true
 		}
 	} else {
+		now := time.Now()
 		loss = 10000
 		t.fails++
 		t.succs = 0
-		if t.healthy && t.fails >= cfg.Fall {
+		t.lastFail = now
+		t.lastFailSeq = failSeq.Add(1)
+		if cfg.Passive {
+			if t.fails >= cfg.Fall {
+				t.healthy = false
+				cd := cfg.Cooldown
+				if cd <= 0 {
+					cd = defaultPassiveCooldown
+				}
+				t.downUntil = now.Add(cd)
+			}
+		} else if t.healthy && t.fails >= cfg.Fall {
 			t.healthy = false
 			if cfg.Cooldown > 0 {
-				t.cooldownUntil = time.Now().Add(cfg.Cooldown)
+				t.cooldownUntil = now.Add(cfg.Cooldown)
 			}
 		}
 	}
@@ -188,6 +225,26 @@ func (b *Balancer) candidates() []*Target {
 		return prim
 	}
 	return backup
+}
+
+// PickOrFallback chooses a healthy target via Pick, or if every target is
+// currently unhealthy, falls back to the least-recently-failed target so a
+// forwarding rule never permanently stalls.
+func (b *Balancer) PickOrFallback(src string) *Target {
+	if t := b.Pick(src); t != nil {
+		return t
+	}
+	var best *Target
+	var bestTime time.Time
+	var bestSeq uint64
+	for _, t := range b.Targets {
+		lf, seq := t.lastFailure()
+		if best == nil || lf.Before(bestTime) ||
+			(lf.Equal(bestTime) && (seq < bestSeq || (seq == bestSeq && !t.Backup && best.Backup))) {
+			best, bestTime, bestSeq = t, lf, seq
+		}
+	}
+	return best
 }
 
 // Pick chooses a target for a connection from src (ip or ip:port). It

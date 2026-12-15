@@ -585,7 +585,7 @@ func TestSpoolMergeFreshBatchIDAndAckReporting(t *testing.T) {
 		fwd:   engine.New(),
 		guard: NewGuard(),
 		spool: sp2,
-		sent:  map[string]time.Time{},
+		sent:  map[string]sentBatch{},
 	}
 	batch, err := ag.spool.Write([]agentproto.TrafficItem{{Kind: agentproto.ItemIdentity, ID: "u.u1.n1", Up: 400}}, now, now)
 	if err != nil {

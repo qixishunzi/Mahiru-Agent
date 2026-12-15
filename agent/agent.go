@@ -53,14 +53,20 @@ type Agent struct {
 	settingsMu sync.Mutex
 	settings   agentproto.AgentSettings
 
-	sentMu sync.Mutex
-	sent   map[string]time.Time
+	sentMu    sync.Mutex
+	sent      map[string]sentBatch
+	budgetSeq uint64
 
 	applyMu sync.Mutex
 	ifPrev  map[string][2]uint64
 
 	usageMu   sync.Mutex
 	usageLast bool // the previous usage report listed someone
+}
+
+type sentBatch struct {
+	at        time.Time
+	budgetSeq uint64
 }
 
 // New creates an agent from its config.
@@ -72,7 +78,7 @@ func New(cfg *Config, logs *lineBuffer) (*Agent, error) {
 	b := make([]byte, 6)
 	rand.Read(b)
 	a := &Agent{cfg: cfg, conn: conn, xr: xrayrt.New(), lim: limiter.New(), mon: trafficmon.New(0), fwd: engine.New(), guard: NewGuard(), sampler: &Sampler{},
-		logs: logs, bootID: hex.EncodeToString(b), sent: map[string]time.Time{},
+		logs: logs, bootID: hex.EncodeToString(b), sent: map[string]sentBatch{},
 		settings: agentproto.AgentSettings{HeartbeatSec: 10, CollectSec: 10, ReportSec: 30}}
 	a.spool, err = OpenSpool(filepath.Join(cfg.DataDir, "spool"), cfg.ServerID, a.bootID)
 	if err != nil {
@@ -104,7 +110,7 @@ func New(cfg *Config, logs *lineBuffer) (*Agent, error) {
 func (a *Agent) Run(ctx context.Context) error {
 	a.refreshCapabilities()
 	// before the restored configuration starts: DNS auto mode needs it
-	a.applier.SetDNSEnv(ctx, DetectDNS(3*time.Second))
+	a.applier.SetDNSEnv(ctx, DetectDNS(DNSDetectTimeout))
 	if err := a.applier.Restore(ctx); err != nil {
 		slog.Error("restoring last configuration failed", "err", err)
 	}
@@ -150,7 +156,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		{func() time.Duration { return 2 * time.Second }, a.shipLogs},
 		{func() time.Duration { return LiveEvery }, a.shipLive},
 		{func() time.Duration { return DNSCheckEvery }, func(ctx context.Context) {
-			a.applier.SetDNSEnv(ctx, DetectDNS(3*time.Second))
+			a.applier.CheckDNSEnv(ctx, DetectDNS(DNSDetectTimeout))
 		}},
 	} {
 		loops.Add(1)
@@ -191,7 +197,10 @@ func (a *Agent) applyLimits(acc agentproto.Access) {
 	for _, id := range acc.Identities {
 		budgets[id.Identity] = id.BudgetBytes
 	}
+	a.sentMu.Lock()
+	a.budgetSeq++
 	a.lim.SetBudgets(budgets)
+	a.sentMu.Unlock()
 }
 
 func (a *Agent) getSettings() agentproto.AgentSettings {
@@ -294,9 +303,13 @@ func (a *Agent) hello() agentproto.Envelope {
 	h := agentproto.Hello{AgentVersion: Version, Proto: agentproto.Proto, BootID: a.bootID, BinarySHA256: binarySum(), AppliedRevision: rev,
 		AppliedDigest: dig, Capabilities: caps, Host: HostInfo(), PendingBatches: a.spool.Count()}
 	env, _ := agentproto.NewEnvelope(agentproto.TypeHello, "hello-"+a.bootID, h)
-	// resend everything pending after reconnecting
+	// resend everything pending after reconnecting while preserving the original
+	// budgetSeq of batches that were already in flight before a budget refresh
 	a.sentMu.Lock()
-	a.sent = map[string]time.Time{}
+	for id, sb := range a.sent {
+		sb.at = time.Time{}
+		a.sent[id] = sb
+	}
 	a.sentMu.Unlock()
 	return env
 }
@@ -322,8 +335,12 @@ func (a *Agent) handle(env agentproto.Envelope) {
 	case agentproto.TypeAccess:
 		var acc agentproto.Access
 		if env.Decode(&acc) == nil {
-			a.guard.SetAccess(acc)
-			a.applyLimits(acc)
+			if a.applier != nil {
+				a.applier.ApplyAccess(context.Background(), acc)
+			} else {
+				a.guard.SetAccess(acc)
+				a.applyLimits(acc)
+			}
 		}
 	case agentproto.TypeCluster:
 		var c agentproto.ClusterLimits
@@ -455,20 +472,28 @@ func (a *Agent) shipLive(ctx context.Context) {
 
 func (a *Agent) ackBatch(batchID string) {
 	b := a.spool.Ack(batchID)
-	a.sentMu.Lock()
-	delete(a.sent, batchID)
-	a.sentMu.Unlock()
-	if b == nil {
-		return
-	}
-	reported := map[string]int64{}
-	for _, it := range b.Items {
-		if it.Kind == agentproto.ItemIdentity && it.Up+it.Down > 0 {
-			reported[it.ID] += it.Up + it.Down
+	var reported map[string]int64
+	if b != nil {
+		reported = map[string]int64{}
+		for _, it := range b.Items {
+			if it.Kind == agentproto.ItemIdentity && it.Up+it.Down > 0 {
+				reported[it.ID] += it.Up + it.Down
+			}
 		}
 	}
+	a.sentMu.Lock()
+	sb, wasSent := a.sent[batchID]
+	delete(a.sent, batchID)
+	afterBudget := wasSent && sb.budgetSeq < a.budgetSeq
 	if len(reported) > 0 {
-		a.lim.ReportedBytes(reported)
+		if afterBudget {
+			a.lim.AckedAfterBudget(reported)
+		} else {
+			a.lim.ReportedBytes(reported)
+		}
+	}
+	a.sentMu.Unlock()
+	if len(reported) > 0 {
 		a.guard.Acked(reported)
 	}
 }
@@ -538,15 +563,22 @@ func (a *Agent) flushSpool(ctx context.Context) {
 	now := time.Now()
 	for _, b := range a.spool.Pending(50) {
 		a.sentMu.Lock()
+		if a.sent == nil {
+			a.sent = map[string]sentBatch{}
+		}
 		last, sent := a.sent[b.BatchID]
-		if sent && now.Sub(last) < time.Minute {
+		if sent && !last.at.IsZero() && now.Sub(last.at) < time.Minute {
 			a.sentMu.Unlock()
 			continue
 		}
-		a.sent[b.BatchID] = now
-		if len(a.sent) > 10000 {
-			a.sent = map[string]time.Time{}
+		seq := a.budgetSeq
+		if sent {
+			seq = last.budgetSeq
 		}
+		if len(a.sent) > 10000 {
+			a.sent = map[string]sentBatch{}
+		}
+		a.sent[b.BatchID] = sentBatch{at: now, budgetSeq: seq}
 		a.sentMu.Unlock()
 		a.conn.Send(agentproto.TypeTraffic, b)
 	}

@@ -101,3 +101,26 @@ func TestAutoLimitBurst(t *testing.T) {
 		t.Fatalf("rules removed: %v", got)
 	}
 }
+
+// Bug #7: High byte counts (> 1.15 GiB in a 1s tick) must not overflow int64
+// when computing bits/sec in AutoTick.
+func TestAutoLimitHighThroughputNoInt64Overflow(t *testing.T) {
+	l := New()
+	clock := time.Unix(1_800_000_000, 0)
+	l.now = func() time.Time { return clock }
+	l.SetAuto(map[string][]agentproto.AutoLimit{
+		"usr1": {{Trigger: "sustained", ThresholdBps: 1_000 * mbps, LimitBps: 100 * mbps, DurationSec: 1, LimitSec: 30}},
+	})
+	if _, err := l.Admit(context.Background(), inbound("u.usr1.n1", "198.51.100.1")); err != nil {
+		t.Fatal(err)
+	}
+	st := l.ustate["usr1"]
+	l.AutoTick() // baseline
+	// 2 GiB in 1 second = 17.18 Gbps; previously (2<<30)*8*1e9 overflowed int64 to negative!
+	st.tickDown.Add(2 << 30)
+	clock = clock.Add(time.Second)
+	l.AutoTick()
+	if got := limitOf(&st.down); got != 12_500_000 { // 100 Mbps = 12.5 MB/s
+		t.Fatalf("high throughput overflowed AutoTick rate calculation: got limit %v B/s, want 12500000", got)
+	}
+}

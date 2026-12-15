@@ -361,3 +361,209 @@ func TestRateLimit(t *testing.T) {
 		t.Fatalf("rate limit not enforced: %v", el)
 	}
 }
+
+// Bug #9a: Changing only QuotaBytes updates remain atomically in-place without
+// restarting the rule or dropping active TCP connections.
+func TestInPlaceQuotaUpdateDoesNotRestartRule(t *testing.T) {
+	target, _ := echoServer(t, "Q:")
+	port := freePort(t)
+	e := New()
+	defer e.Close()
+
+	rule := agentproto.ForwardRule{
+		ID:         "q1",
+		Protocol:   "tcp",
+		Listen:     "127.0.0.1:" + strconv.Itoa(port),
+		Targets:    []agentproto.ForwardTarget{{Address: target}},
+		QuotaBytes: 1000,
+	}
+	if err := e.Apply([]agentproto.ForwardRule{rule}); err != nil {
+		t.Fatal(err)
+	}
+	c, err := net.DialTimeout("tcp", rule.Listen, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(3 * time.Second))
+	rd := bufio.NewReader(c)
+	io.WriteString(c, "one\n")
+	if line, err := rd.ReadString('\n'); err != nil || strings.TrimSpace(line) != "Q:one" {
+		t.Fatalf("before quota refresh: %q %v", line, err)
+	}
+
+	// Update ONLY QuotaBytes -> must NOT restart rule or drop c!
+	rule.QuotaBytes = 5000
+	if err := e.Apply([]agentproto.ForwardRule{rule}); err != nil {
+		t.Fatal(err)
+	}
+	io.WriteString(c, "two\n")
+	if line, err := rd.ReadString('\n'); err != nil || strings.TrimSpace(line) != "Q:two" {
+		t.Fatalf("quota refresh dropped active connection: %q %v", line, err)
+	}
+	if st := e.Status(); len(st) != 1 || st[0].Conns != 1 {
+		t.Fatalf("expected same active connection still tracked on rule: %+v", st)
+	}
+}
+
+// Bug #9b: stopListening closes listeners without canceling active connections;
+// active connections continue running until natural close or drainTimeout.
+func TestGracefulDrainKeepsActiveConnectionsUntilTimeout(t *testing.T) {
+	target, _ := echoServer(t, "D:")
+	port := freePort(t)
+	e := New()
+	defer e.Close()
+
+	rule := agentproto.ForwardRule{
+		ID:       "dr1",
+		Protocol: "tcp",
+		Listen:   "127.0.0.1:" + strconv.Itoa(port),
+		Targets:  []agentproto.ForwardTarget{{Address: target}},
+		LB:       agentproto.LBParams{DrainSec: 1},
+	}
+	if err := e.Apply([]agentproto.ForwardRule{rule}); err != nil {
+		t.Fatal(err)
+	}
+	c, err := net.DialTimeout("tcp", rule.Listen, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(4 * time.Second))
+	rd := bufio.NewReader(c)
+	io.WriteString(c, "before\n")
+	if line, err := rd.ReadString('\n'); err != nil || strings.TrimSpace(line) != "D:before" {
+		t.Fatalf("initial echo failed: %q %v", line, err)
+	}
+
+	// Remove rule -> listener stops, but active connection stays alive during 1s drain!
+	if err := e.Apply(nil); err != nil {
+		t.Fatal(err)
+	}
+	// New connections to the old port must be refused
+	if cNew, err := net.DialTimeout("tcp", rule.Listen, 200*time.Millisecond); err == nil {
+		cNew.Close()
+		t.Fatal("listener should be closed after rule removal")
+	}
+	// Existing connection MUST still echo during drain window
+	io.WriteString(c, "during-drain\n")
+	if line, err := rd.ReadString('\n'); err != nil || strings.TrimSpace(line) != "D:during-drain" {
+		t.Fatalf("active connection killed immediately instead of draining: %q %v", line, err)
+	}
+	// After DrainSec (1s) elapses, straggler connection MUST be closed by drain cleanup
+	time.Sleep(1300 * time.Millisecond)
+	c.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	buf := make([]byte, 16)
+	if _, err := c.Read(buf); err == nil {
+		t.Fatal("straggler connection stayed open past DrainSec")
+	}
+}
+
+// Bug #9c: Passive failure with HealthCheck.Enabled == false does not permanently
+// blackhole a target once it comes back online (all-down fallback + cooldown).
+func TestPassiveTargetRecoversWithoutActiveHealthCheck(t *testing.T) {
+	// Reserve a port that starts dead (not listening yet)
+	deadPort := freePort(t)
+	targetAddr := "127.0.0.1:" + strconv.Itoa(deadPort)
+	port := freePort(t)
+	e := New()
+	defer e.Close()
+
+	rule := agentproto.ForwardRule{
+		ID:               "p1",
+		Protocol:         "tcp",
+		Listen:           "127.0.0.1:" + strconv.Itoa(port),
+		Targets:          []agentproto.ForwardTarget{{Address: targetAddr}},
+		ConnectTimeoutMs: 200,
+		HealthCheck:      agentproto.HealthCheckSpec{Enabled: false, Fall: 1, CooldownSec: 60},
+	}
+	if err := e.Apply([]agentproto.ForwardRule{rule}); err != nil {
+		t.Fatal(err)
+	}
+	// Trip passive Fall=1 while target is down
+	if got := roundTrip(t, rule.Listen, "down"); got != "" {
+		t.Fatalf("expected failure while target is down, got %q", got)
+	}
+	if st := e.Status(); len(st) != 1 || st[0].Targets[0].Healthy {
+		t.Fatalf("expected target marked unhealthy after passive failure: %+v", st)
+	}
+
+	// Bring the target back up on deadPort
+	ln, err := net.Listen("tcp", targetAddr)
+	if err != nil {
+		t.Fatalf("re-bind target %s: %v", targetAddr, err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				line, err := bufio.NewReader(c).ReadString('\n')
+				if err == nil {
+					io.WriteString(c, "BACK:"+line)
+				}
+			}(c)
+		}
+	}()
+
+	// Even during cooldown, all-down fallback MUST pick the target and restore health!
+	if got := roundTrip(t, rule.Listen, "hello"); got != "BACK:hello" {
+		t.Fatalf("rule permanently stalled after passive failure: got %q", got)
+	}
+	if st := e.Status(); len(st) != 1 || !st[0].Targets[0].Healthy {
+		t.Fatalf("expected target to recover to healthy after successful dial: %+v", st)
+	}
+}
+
+// Bug #9d: udpLoop stays alive under rate limiting instead of exiting permanently.
+func TestUDPLoopResilientUnderRateLimit(t *testing.T) {
+	up, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer up.Close()
+	go func() {
+		b := make([]byte, 2048)
+		for {
+			n, a, err := up.ReadFromUDP(b)
+			if err != nil {
+				return
+			}
+			_, _ = up.WriteToUDP(append([]byte("OK:"), b[:n]...), a)
+		}
+	}()
+	port := freePort(t)
+	e := New()
+	defer e.Close()
+	rule := agentproto.ForwardRule{
+		ID:            "url",
+		Protocol:      "udp",
+		Listen:        "127.0.0.1:" + strconv.Itoa(port),
+		Targets:       []agentproto.ForwardTarget{{Address: up.LocalAddr().String()}},
+		SpeedLimitBps: 512_000, // 64 KB/s
+	}
+	if err := e.Apply([]agentproto.ForwardRule{rule}); err != nil {
+		t.Fatal(err)
+	}
+	c, err := net.Dial("udp", rule.Listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	buf := make([]byte, 2048)
+	for i := 0; i < 3; i++ {
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		msg := "pkt" + strconv.Itoa(i)
+		if _, err := c.Write([]byte(msg)); err != nil {
+			t.Fatal(err)
+		}
+		n, err := c.Read(buf)
+		if err != nil || string(buf[:n]) != "OK:"+msg {
+			t.Fatalf("packet %d failed: %q %v", i, string(buf[:n]), err)
+		}
+	}
+}

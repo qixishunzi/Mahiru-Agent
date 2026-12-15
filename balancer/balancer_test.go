@@ -147,3 +147,66 @@ func TestNegativeScoreHysteresis(t *testing.T) {
 		t.Fatalf("expected switch to a:1 when clearly better, got %s", got)
 	}
 }
+
+// Bug #9c: Passive failures trip a cooldown (downUntil) so targets automatically
+// become eligible for retry instead of staying permanently blackholed.
+func TestPassiveCooldownAutoRecovery(t *testing.T) {
+	ts := targets(1, 1)
+	b := New(Failover, ts, 0)
+	cfg := HealthConfig{Fall: 2, Cooldown: 60 * time.Millisecond, Passive: true}
+
+	ts[0].Report(false, 0, cfg)
+	if !ts[0].Healthy() {
+		t.Fatal("must stay healthy before Fall")
+	}
+	ts[0].Report(false, 0, cfg)
+	if ts[0].Healthy() {
+		t.Fatal("must become unhealthy at Fall")
+	}
+	if b.Pick("x").Addr != "b:1" {
+		t.Fatal("must fail over to b during passive cooldown")
+	}
+	time.Sleep(75 * time.Millisecond)
+	if !ts[0].Healthy() {
+		t.Fatal("passive target must auto-reenter rotation after cooldown")
+	}
+	if b.Pick("x").Addr != "a:1" {
+		t.Fatal("failover should retry a after passive cooldown")
+	}
+	// A failed retry puts it right back into cooldown
+	ts[0].Report(false, 0, cfg)
+	if ts[0].Healthy() {
+		t.Fatal("failed retry must re-arm passive cooldown")
+	}
+	time.Sleep(75 * time.Millisecond)
+	// A successful retry recovers it permanently
+	ts[0].Report(true, time.Millisecond, cfg)
+	if !ts[0].Healthy() || ts[0].Fails() != 0 {
+		t.Fatal("successful retry must clear failures and restore healthy state")
+	}
+}
+
+// Bug #9c: When all targets are unhealthy, PickOrFallback selects the
+// least-recently-failed target and rotates on subsequent failures.
+func TestPickOrFallbackLeastRecentlyFailed(t *testing.T) {
+	ts := targets(1, 1)
+	b := New(RoundRobin, ts, 0)
+	cfg := HealthConfig{Fall: 1, Cooldown: time.Minute, Passive: true}
+
+	ts[0].Report(false, 0, cfg) // failed first
+	ts[1].Report(false, 0, cfg) // failed second
+
+	if b.Pick("x") != nil {
+		t.Fatal("Pick must still return nil when all targets are unhealthy")
+	}
+	first := b.PickOrFallback("x")
+	if first == nil || first.Addr != "a:1" {
+		t.Fatalf("expected least-recently-failed a:1, got %v", first)
+	}
+	// If a:1 fails again, b:1 is now least-recently-failed
+	first.Report(false, 0, cfg)
+	second := b.PickOrFallback("x")
+	if second == nil || second.Addr != "b:1" {
+		t.Fatalf("expected rotation to b:1 after a:1 failed again, got %v", second)
+	}
+}

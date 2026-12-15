@@ -61,14 +61,19 @@ func TestRenderCoreRemovesBlockedIdentities(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := string(out)
-	if strings.Contains(s, `"u.a.n"`) {
-		t.Fatalf("blocked identity still present: %s", s)
-	}
 	var cfg map[string]any
-	json.Unmarshal(out, &cfg)
+	if err := json.Unmarshal(out, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	clients := cfg["inbounds"].([]any)[0].(map[string]any)["settings"].(map[string]any)["clients"].([]any)
+	if len(clients) != 1 || clients[0].(map[string]any)["email"] != "u.b.n" {
+		t.Fatalf("blocked identity must be removed from inbound clients: %v", clients)
+	}
+	// Routing rules must remain untouched so blocking a user preserves the Xray
+	// skeleton hash and applies via hot syncUsers without restarting Xray.
 	rules := cfg["routing"].(map[string]any)["rules"].([]any)
-	if len(rules) != 2 {
-		t.Fatalf("a rule whose user list became empty must be dropped (it would match everyone): %v", rules)
+	if len(rules) != 3 {
+		t.Fatalf("routing rules must not be mutated when filtering blocked users: %v", rules)
 	}
 	if !strings.Contains(s, "/var/lib/m/certs/c/fullchain.pem") {
 		t.Fatal("certificate placeholder not substituted")

@@ -48,7 +48,7 @@ var (
 
 // DeviceGrace keeps a device slot reserved after its last connection closes,
 // so a client reconnecting from the same IP is not raced by another device.
-const DeviceGrace = 60 * time.Second
+const DeviceGrace = 20 * time.Second
 
 // Synthetic identities injected into rendered Xray configs when every real user
 // on an inbound is blocked; Admit always rejects them.
@@ -57,12 +57,22 @@ const (
 	BlockedDummyPrefix   = "__mahiru_blocked_"
 )
 
-type bucket struct{ lim atomic.Pointer[rate.Limiter] }
+type rateState struct {
+	bps int64
+	lim *rate.Limiter
+}
+
+type bucket struct{ lim atomic.Pointer[rateState] }
 
 // set configures the bucket for bitsPerSec (0 removes the limit).
+// It swaps an immutable rateState instead of mutating Burst in place on a live
+// *rate.Limiter, avoiding WaitN("exceeds limiter's burst") races.
 func (b *bucket) set(bitsPerSec int64) {
 	if bitsPerSec <= 0 {
 		b.lim.Store(nil)
+		return
+	}
+	if cur := b.lim.Load(); cur != nil && cur.bps == bitsPerSec {
 		return
 	}
 	bps := float64(bitsPerSec) / 8
@@ -70,19 +80,17 @@ func (b *bucket) set(bitsPerSec int64) {
 	if burst < 32<<10 {
 		burst = 32 << 10
 	}
-	if l := b.lim.Load(); l != nil {
-		l.SetLimit(rate.Limit(bps))
-		l.SetBurst(burst)
-		return
-	}
-	b.lim.Store(rate.NewLimiter(rate.Limit(bps), burst))
+	b.lim.Store(&rateState{bps: bitsPerSec, lim: rate.NewLimiter(rate.Limit(bps), burst)})
 }
 
 func (b *bucket) wait(ctx context.Context, n int) error {
-	l := b.lim.Load()
-	for l != nil && n > 0 {
-		k := min(n, l.Burst())
-		if err := l.WaitN(ctx, k); err != nil {
+	for n > 0 {
+		cur := b.lim.Load()
+		if cur == nil {
+			return nil
+		}
+		k := min(n, cur.lim.Burst())
+		if err := cur.lim.WaitN(ctx, k); err != nil {
 			return err
 		}
 		n -= k
@@ -125,10 +133,11 @@ type nodeState struct {
 // budget is the traffic an identity may still use on this server (bytes),
 // counted live by its connections.
 type budget struct {
-	left       atomic.Int64
-	unreported atomic.Int64 // counted since the last acknowledged traffic report
-	unlimited  atomic.Bool  // true once budget enforcement is lifted
-	gone       bool         // no longer listed by the panel (SetBudgets only)
+	left        atomic.Int64
+	panelBudget atomic.Int64 // last raw budget pushed by the panel (>= 0)
+	unreported  atomic.Int64 // counted since the last acknowledged traffic report
+	unlimited   atomic.Bool  // true once budget enforcement is lifted
+	gone        bool         // no longer listed by the panel (SetBudgets only)
 }
 
 // Limiter holds the limits and the live connection state.
@@ -332,8 +341,10 @@ func (l *Limiter) SetBudgets(bytes map[string]int64) {
 		}
 		b.unlimited.Store(false)
 		if v == 0 {
+			b.panelBudget.Store(0)
 			b.left.Store(0)
 		} else {
+			b.panelBudget.Store(v)
 			b.left.Store(v - b.unreported.Load())
 		}
 		b.gone = false
@@ -348,6 +359,7 @@ func (l *Limiter) SetBudgets(bytes map[string]int64) {
 				continue
 			}
 			b.unlimited.Store(false)
+			b.panelBudget.Store(0)
 			b.left.Store(0)
 			b.gone = true
 			next[id] = b
@@ -359,6 +371,8 @@ func (l *Limiter) SetBudgets(bytes map[string]int64) {
 // Reported tells the budgets that all traffic counted so far has been
 // acknowledged by the panel (its next budgets include it).
 func (l *Limiter) Reported() {
+	l.budMu.Lock()
+	defer l.budMu.Unlock()
 	if m := l.budgets.Load(); m != nil {
 		for _, b := range *m {
 			b.unreported.Store(0)
@@ -369,6 +383,8 @@ func (l *Limiter) Reported() {
 // ReportedBytes credits acknowledged traffic bytes per identity so their
 // unreported counters drop only by what the panel has actually received.
 func (l *Limiter) ReportedBytes(bytes map[string]int64) {
+	l.budMu.Lock()
+	defer l.budMu.Unlock()
 	m := l.budgets.Load()
 	if m == nil {
 		return
@@ -381,15 +397,63 @@ func (l *Limiter) ReportedBytes(bytes map[string]int64) {
 		if b == nil {
 			continue
 		}
+		decUnreported(b, n)
+	}
+}
+
+// AckedAfterBudget credits acknowledged traffic bytes for a batch that was
+// already in flight when a newer SetBudgets arrived (and subtracted those
+// unreported bytes from b.left). It reduces unreported and restores up to the
+// credited amount back to b.left, capped at b.panelBudget so a zero-budget or
+// capped identity is never over-credited.
+func (l *Limiter) AckedAfterBudget(bytes map[string]int64) {
+	l.budMu.Lock()
+	defer l.budMu.Unlock()
+	m := l.budgets.Load()
+	if m == nil {
+		return
+	}
+	for id, n := range bytes {
+		if n <= 0 {
+			continue
+		}
+		b := (*m)[id]
+		if b == nil {
+			continue
+		}
+		credited := decUnreported(b, n)
+		if credited <= 0 || b.unlimited.Load() || b.gone {
+			continue
+		}
+		capLeft := b.panelBudget.Load()
+		if capLeft <= 0 {
+			continue
+		}
 		for {
-			cur := b.unreported.Load()
-			next := cur - n
-			if next < 0 {
-				next = 0
+			cur := b.left.Load()
+			next := cur + credited
+			if next > capLeft {
+				next = capLeft
 			}
-			if b.unreported.CompareAndSwap(cur, next) {
+			if next <= cur {
 				break
 			}
+			if b.left.CompareAndSwap(cur, next) {
+				break
+			}
+		}
+	}
+}
+
+func decUnreported(b *budget, n int64) int64 {
+	for {
+		cur := b.unreported.Load()
+		next := cur - n
+		if next < 0 {
+			next = 0
+		}
+		if b.unreported.CompareAndSwap(cur, next) {
+			return cur - next
 		}
 	}
 }
@@ -579,24 +643,26 @@ func (l *Limiter) Admit(ctx context.Context, in *session.Inbound) (dispatcher.Sh
 		ipc.refs++
 	}
 	l.seq++
+	timeoutOnly := ctx != nil && session.TimeoutOnlyFromContext(ctx)
 	sCtx, sCancel := context.WithCancel(context.Background())
 	var stopAfter func() bool
-	if ctx != nil && !session.TimeoutOnlyFromContext(ctx) {
+	if ctx != nil && !timeoutOnly {
 		stopAfter = context.AfterFunc(ctx, sCancel)
 	}
 	c := &conn{
-		l:         l,
-		sctx:      sCtx,
-		sCancel:   sCancel,
-		stopAfter: stopAfter,
-		identity:  identity,
-		nid:       nid,
-		user:      st,
-		node:      ns,
-		ip:        ip,
-		ipc:       ipc,
-		rec:       rec,
-		seq:       l.seq,
+		l:           l,
+		sctx:        sCtx,
+		sCancel:     sCancel,
+		stopAfter:   stopAfter,
+		timeoutOnly: timeoutOnly,
+		identity:    identity,
+		nid:         nid,
+		user:        st,
+		node:        ns,
+		ip:          ip,
+		ipc:         ipc,
+		rec:         rec,
+		seq:         l.seq,
 	}
 	c.route.Store(initRoute)
 	st.open[c] = struct{}{}
@@ -634,25 +700,26 @@ var _ dispatcher.RouteObserver = (*conn)(nil)
 
 // conn is the Shaper of one connection.
 type conn struct {
-	l         *Limiter
-	sctx      context.Context
-	sCancel   context.CancelFunc
-	stopAfter func() bool
-	closeOnce sync.Once
-	route     atomic.Pointer[ConnRoute]
-	identity  string
-	nid       string
-	user      *userState
-	node      *nodeState
-	ip        string
-	ipc       *ipCounter // bytes per client IP
-	rec       Recorder   // traffic monitoring, nil when off
-	up, down  atomic.Int64
-	id        uint64    // live connection id (monitoring on)
-	start     time.Time // admitted at (monitoring on)
-	seq       uint64    // admission order
-	cut       atomic.Pointer[error]
-	released  bool // counted out already (cut by a lowered limit; under Limiter.mu)
+	l           *Limiter
+	sctx        context.Context
+	sCancel     context.CancelFunc
+	stopAfter   func() bool
+	timeoutOnly bool
+	closeOnce   sync.Once
+	route       atomic.Pointer[ConnRoute]
+	identity    string
+	nid         string
+	user        *userState
+	node        *nodeState
+	ip          string
+	ipc         *ipCounter // bytes per client IP
+	rec         Recorder   // traffic monitoring, nil when off
+	up, down    atomic.Int64
+	id          uint64    // live connection id (monitoring on)
+	start       time.Time // admitted at (monitoring on)
+	seq         uint64    // admission order
+	cut         atomic.Pointer[error]
+	released    bool // counted out already (cut by a lowered limit; under Limiter.mu)
 }
 
 func (c *conn) routeSnapshot() ConnRoute {
@@ -767,11 +834,20 @@ func (c *conn) Downlink(n int32) error {
 
 func (c *conn) Close() {
 	c.closeOnce.Do(func() {
-		if c.stopAfter != nil {
-			c.stopAfter()
-		}
-		if c.sCancel != nil {
-			c.sCancel()
+		// On normal TCP half-close, Xray's shapedReader/shapedWriter invokes
+		// Close() when one direction hits EOF while the other direction may
+		// still be transferring through bucket.wait(c.sctx). Do not cancel
+		// sctx on normal Close() unless the connection was cut/blocked or is
+		// an XUDP TimeoutOnly flow not linked to the parent context; normal
+		// connections cancel sctx automatically via AfterFunc when Xray ends
+		// the full session.
+		if c.cutErr() != nil || c.l.isBlocked(c.identity) || c.timeoutOnly {
+			if c.stopAfter != nil {
+				c.stopAfter()
+			}
+			if c.sCancel != nil {
+				c.sCancel()
+			}
 		}
 		if c.user == nil {
 			return
@@ -1093,9 +1169,9 @@ func (l *Limiter) sweepIdleLocked(now time.Time) {
 	}
 }
 
-// Usage returns, for each user with a limit who is online here (or was,
-// within DeviceGrace / since the previous call), the devices, connections
-// and bytes since the previous call, and resets the byte counts.
+// Usage returns, for each user with a limit who is online here (or moved
+// traffic since the previous call), the devices with active connections,
+// connections and bytes since the previous call, and resets the byte counts.
 func (l *Limiter) Usage() agentproto.UserUsage {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -1114,7 +1190,7 @@ func (l *Limiter) Usage() agentproto.UserUsage {
 		}
 		u := agentproto.UserUse{Limit: lim, Conns: st.conns, Up: st.upN.Swap(0), Down: st.downN.Swap(0)}
 		for addr, d := range st.devices {
-			if d.conns > 0 || now.Sub(d.lastSeen) <= DeviceGrace {
+			if d.conns > 0 {
 				u.IPs = append(u.IPs, addr)
 			}
 		}

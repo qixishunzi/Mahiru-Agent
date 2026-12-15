@@ -47,8 +47,8 @@ func TestClusterDevicesAndConns(t *testing.T) {
 }
 
 func limitOf(b *bucket) rate.Limit {
-	if l := b.lim.Load(); l != nil {
-		return l.Limit()
+	if s := b.lim.Load(); s != nil {
+		return s.lim.Limit()
 	}
 	return rate.Inf
 }

@@ -41,28 +41,30 @@ func New() *Engine {
 }
 
 type rule struct {
-	spec      agentproto.ForwardRule
-	specJSON  string
-	eng       *Engine
-	ctx       context.Context
-	cancel    context.CancelFunc
-	tcpLns    []net.Listener
-	udpConns  []*net.UDPConn
-	lbs       []*balancer.Balancer // one per port offset (shared targets)
-	targets   []*balancer.Target
-	allow     []netip.Prefix
-	deny      []netip.Prefix
-	upLim     *rate.Limiter
-	downLim   *rate.Limiter
-	conns     atomic.Int64
-	up, down  atomic.Int64 // bytes since last collect
-	newConns  atomic.Int64
-	remain    atomic.Int64 // quota remaining (-1 unlimited)
-	rateUp    atomic.Int64
-	rateDown  atomic.Int64
-	lastAt    time.Time
-	listenErr string
-	wg        sync.WaitGroup
+	spec         agentproto.ForwardRule
+	specJSON     string
+	eng          *Engine
+	listenCtx    context.Context
+	listenCancel context.CancelFunc
+	ctx          context.Context
+	cancel       context.CancelFunc
+	tcpLns       []net.Listener
+	udpConns     []*net.UDPConn
+	lbs          []*balancer.Balancer // one per port offset (shared targets)
+	targets      []*balancer.Target
+	allow        []netip.Prefix
+	deny         []netip.Prefix
+	upLim        *rate.Limiter
+	downLim      *rate.Limiter
+	conns        atomic.Int64
+	up, down     atomic.Int64 // bytes since last collect
+	newConns     atomic.Int64
+	remain       atomic.Int64 // quota remaining (-1 unlimited)
+	rateUp       atomic.Int64
+	rateDown     atomic.Int64
+	lastAt       time.Time
+	listenErr    string
+	wg           sync.WaitGroup
 }
 
 // Validate checks rules without applying them.
@@ -166,11 +168,22 @@ func (e *Engine) Apply(rules []agentproto.ForwardRule) error {
 	for _, r := range mine {
 		want[r.ID] = r
 	}
+	type quotaChange struct {
+		r         *rule
+		oldSpec   int64
+		oldRemain int64
+	}
+	var quotaChanges []quotaChange
 	var stopped []*rule
 	for id, cur := range e.rules {
 		w, ok := want[id]
 		if ok && specKey(w) == cur.specJSON {
-			delete(want, id) // unchanged
+			if w.QuotaBytes != cur.spec.QuotaBytes {
+				quotaChanges = append(quotaChanges, quotaChange{r: cur, oldSpec: cur.spec.QuotaBytes, oldRemain: cur.remain.Load()})
+				cur.setQuota(w.QuotaBytes)
+				cur.spec.QuotaBytes = w.QuotaBytes
+			}
+			delete(want, id) // unchanged (or quota updated in place)
 			continue
 		}
 		cur.stopListening()
@@ -182,9 +195,14 @@ func (e *Engine) Apply(rules []agentproto.ForwardRule) error {
 	for _, spec := range want {
 		r, err := e.start(spec)
 		if err != nil {
-			// rollback: stop what we started, restart what we stopped
+			// rollback: restore in-place quota edits, stop what we started, restart what we stopped
+			for _, qc := range quotaChanges {
+				qc.r.spec.QuotaBytes = qc.oldSpec
+				qc.r.remain.Store(qc.oldRemain)
+			}
 			for _, s := range started {
 				s.stopListening()
+				s.cancel()
 				e.harvestRuleLocked(s)
 				delete(e.rules, s.spec.ID)
 			}
@@ -218,13 +236,23 @@ func drainTimeout(r agentproto.ForwardRule) time.Duration {
 }
 
 func specKey(r agentproto.ForwardRule) string {
+	r.QuotaBytes = 0
 	b, _ := json.Marshal(r)
 	return string(b)
 }
 
+func (r *rule) setQuota(quotaBytes int64) {
+	if quotaBytes > 0 {
+		r.remain.Store(quotaBytes)
+	} else {
+		r.remain.Store(-1)
+	}
+}
+
 func (e *Engine) start(spec agentproto.ForwardRule) (*rule, error) {
+	listenCtx, listenCancel := context.WithCancel(context.Background())
 	ctx, cancel := context.WithCancel(context.Background())
-	r := &rule{spec: spec, specJSON: specKey(spec), eng: e, ctx: ctx, cancel: cancel, lastAt: time.Now()}
+	r := &rule{spec: spec, specJSON: specKey(spec), eng: e, listenCtx: listenCtx, listenCancel: listenCancel, ctx: ctx, cancel: cancel, lastAt: time.Now()}
 	for _, t := range spec.Targets {
 		r.targets = append(r.targets, balancer.NewTarget(t.Address, t.Weight, t.Backup))
 	}
@@ -246,11 +274,7 @@ func (e *Engine) start(spec agentproto.ForwardRule) (*rule, error) {
 		r.upLim = rate.NewLimiter(rate.Limit(bytesPerSec), burst)
 		r.downLim = rate.NewLimiter(rate.Limit(bytesPerSec), burst)
 	}
-	if spec.QuotaBytes > 0 {
-		r.remain.Store(spec.QuotaBytes)
-	} else {
-		r.remain.Store(-1)
-	}
+	r.setQuota(spec.QuotaBytes)
 	host, port, _ := splitListen(spec.Listen)
 	n := spec.PortCount
 	if n <= 0 {
@@ -263,6 +287,7 @@ func (e *Engine) start(spec agentproto.ForwardRule) (*rule, error) {
 				ln, err := net.Listen("tcp", addr)
 				if err != nil {
 					r.stopListening()
+					r.cancel()
 					return nil, err
 				}
 				r.tcpLns = append(r.tcpLns, ln)
@@ -272,11 +297,13 @@ func (e *Engine) start(spec agentproto.ForwardRule) (*rule, error) {
 				ua, err := net.ResolveUDPAddr("udp", addr)
 				if err != nil {
 					r.stopListening()
+					r.cancel()
 					return nil, err
 				}
 				uc, err := net.ListenUDP("udp", ua)
 				if err != nil {
 					r.stopListening()
+					r.cancel()
 					return nil, err
 				}
 				r.udpConns = append(r.udpConns, uc)
@@ -292,7 +319,7 @@ func (e *Engine) start(spec agentproto.ForwardRule) (*rule, error) {
 }
 
 func (r *rule) stopListening() {
-	r.cancel()
+	r.listenCancel()
 	for _, ln := range r.tcpLns {
 		ln.Close()
 	}
@@ -306,7 +333,13 @@ func (r *rule) drain(timeout time.Duration) {
 	go func() { r.wg.Wait(); close(done) }()
 	select {
 	case <-done:
+		r.cancel()
 	case <-time.After(timeout):
+		r.cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+		}
 	}
 }
 
@@ -341,10 +374,12 @@ func (e *Engine) Close() {
 	defer e.mu.Unlock()
 	for id, r := range e.rules {
 		r.stopListening()
+		r.cancel()
 		e.harvestRuleLocked(r)
 		delete(e.rules, id)
 	}
 	for r := range e.draining {
+		r.cancel()
 		e.harvestRuleLocked(r)
 	}
 }

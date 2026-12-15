@@ -20,7 +20,7 @@ func (r *rule) acceptLoop(ln net.Listener, offset int) {
 	for {
 		c, err := ln.Accept()
 		if err != nil {
-			if r.ctx.Err() != nil {
+			if r.listenCtx.Err() != nil || isClosed(err) {
 				return
 			}
 			var ne net.Error
@@ -65,7 +65,7 @@ func (r *rule) handleTCP(client net.Conn, offset int) {
 	var upstream net.Conn
 	tried := map[string]bool{}
 	for attempt := 0; attempt < 3; attempt++ {
-		t := r.lbs[0].Pick(client.RemoteAddr().String())
+		t := r.lbs[0].PickOrFallback(client.RemoteAddr().String())
 		if t == nil || tried[t.Addr] {
 			break
 		}
@@ -167,6 +167,9 @@ func (r *rule) pipe(dst, src net.Conn, lim *rate.Limiter, cnt counter, idle time
 
 func waitN(ctx context.Context, lim *rate.Limiter, n int) error {
 	burst := lim.Burst()
+	if burst <= 0 {
+		return errors.New("rate limiter burst is zero")
+	}
 	for n > 0 {
 		k := n
 		if k > burst {

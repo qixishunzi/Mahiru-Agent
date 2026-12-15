@@ -16,6 +16,7 @@ const defaultOfflineBudgetDelay = 60 * time.Second
 type Guard struct {
 	mu                 sync.Mutex
 	access             agentproto.Access
+	version            int64
 	received           time.Time
 	used               map[string]int64
 	unacked            map[string]int64
@@ -33,8 +34,16 @@ func NewGuard() *Guard {
 
 // SetAccess installs a new access state from the panel. Budgets are fresh
 // allowances computed by the panel, so local consumption counters restart.
+// Stale versions (lower than a previously seen positive Version) are ignored.
 func (g *Guard) SetAccess(a agentproto.Access) {
 	g.mu.Lock()
+	if a.Version > 0 && g.version > 0 && a.Version < g.version {
+		g.mu.Unlock()
+		return
+	}
+	if a.Version > 0 {
+		g.version = a.Version
+	}
 	g.access = a
 	g.received = time.Now()
 	g.used = map[string]int64{}
