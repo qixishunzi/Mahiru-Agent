@@ -450,16 +450,25 @@ func TestHalfCloseDoesNotCancelRateLimitedTransfer(t *testing.T) {
 	}
 }
 
-// Bug #7: DeviceGrace is 20s and Usage() only reports IPs with active connections
-// (d.conns > 0), preventing closed grace IPs from occupying cluster slots.
-func TestDeviceGraceAndUsageReportsActiveIPsOnly(t *testing.T) {
+// Bug #7 + usageIPGrace: DeviceGrace is 20s and usageIPGrace is 15s.
+// For MaxIPs > 0 users, Usage() keeps recently closed IPs visible for usageIPGrace
+// (so short-lived browsing requests cannot bypass cross-server MaxIPs), drops them
+// from Usage() after usageIPGrace, and prunes them locally after DeviceGrace.
+// For speed-only users (MaxIPs == 0), Usage() only reports active IPs (d.conns > 0).
+func TestDeviceGraceAndUsageIPGrace(t *testing.T) {
 	if DeviceGrace != 20*time.Second {
 		t.Fatalf("DeviceGrace = %v, want 20s", DeviceGrace)
+	}
+	if usageIPGrace != 15*time.Second || usageIPGrace > DeviceGrace {
+		t.Fatalf("usageIPGrace = %v, want 15s (<= DeviceGrace)", usageIPGrace)
 	}
 	l := New()
 	clock := time.Unix(1_800_000_000, 0)
 	l.now = func() time.Time { return clock }
-	l.SetLimits(map[string]UserLimit{"usr1": {MaxIPs: 2}}, nil)
+	l.SetLimits(map[string]UserLimit{
+		"usr1": {MaxIPs: 2},
+		"usr2": {UpBps: 1_000_000}, // no MaxIPs
+	}, nil)
 	ctx := context.Background()
 
 	s1, err := l.Admit(ctx, inbound("u.usr1.n1", "198.51.100.1"))
@@ -471,14 +480,253 @@ func TestDeviceGraceAndUsageReportsActiveIPsOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s2.Close()
+
+	u2s1, err := l.Admit(ctx, inbound("u.usr2.n1", "203.0.113.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u2s2, err := l.Admit(ctx, inbound("u.usr2.n1", "203.0.113.2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer u2s2.Close()
 	_ = l.Usage()
 
-	// Close IP 1; it is still within local DeviceGrace, but must NOT be reported in Usage()
+	// Close IP 1 for both users.
 	s1.Close()
-	clock = clock.Add(5 * time.Second)
+	u2s1.Close()
+
+	// At +10s (<= usageIPGrace 15s):
+	// - usr1 (MaxIPs > 0) STILL reports closed IP 1 so other servers enforce MaxIPs.
+	// - usr2 (MaxIPs == 0) only reports active IP 2.
+	clock = clock.Add(10 * time.Second)
 	u := l.Usage()
-	got := u.Users["usr1"]
-	if len(got.IPs) != 1 || got.IPs[0] != "198.51.100.2" {
-		t.Fatalf("Usage() reported idle grace IP: got %v, want [198.51.100.2]", got.IPs)
+	got1 := u.Users["usr1"]
+	if len(got1.IPs) != 2 || got1.IPs[0] != "198.51.100.1" || got1.IPs[1] != "198.51.100.2" {
+		t.Fatalf("MaxIPs user within usageIPGrace: got %v, want [198.51.100.1 198.51.100.2]", got1.IPs)
+	}
+	got2 := u.Users["usr2"]
+	if len(got2.IPs) != 1 || got2.IPs[0] != "203.0.113.2" {
+		t.Fatalf("non-MaxIPs user reported idle IP: got %v, want [203.0.113.2]", got2.IPs)
+	}
+
+	// At +16s (> usageIPGrace 15s, still <= DeviceGrace 20s):
+	// - usr1 no longer reports closed IP 1 in Usage(),
+	// - BUT IP 1 still reserves its local DeviceGrace slot against a 3rd IP.
+	clock = clock.Add(6 * time.Second)
+	u = l.Usage()
+	got1 = u.Users["usr1"]
+	if len(got1.IPs) != 1 || got1.IPs[0] != "198.51.100.2" {
+		t.Fatalf("MaxIPs user past usageIPGrace: got %v, want [198.51.100.2]", got1.IPs)
+	}
+	if _, err := l.Admit(ctx, inbound("u.usr1.n1", "198.51.100.3")); !errors.Is(err, ErrTooManyDevices) {
+		t.Fatalf("3rd device admitted before DeviceGrace elapsed: got %v, want ErrTooManyDevices", err)
+	}
+
+	// At +21s (> DeviceGrace 20s): closed IP 1 is pruned and 3rd IP is admitted.
+	clock = clock.Add(5 * time.Second)
+	s3, err := l.Admit(ctx, inbound("u.usr1.n1", "198.51.100.3"))
+	if err != nil {
+		t.Fatalf("3rd device rejected after DeviceGrace elapsed: %v", err)
+	}
+	s3.Close()
+}
+
+// Cross-server SetCluster immediately cuts surplus local connections
+// deterministically (lexicographically first MaxIPs kept across all servers)
+// and deletes cut IPs from devState.devices so they cannot reuse a grace slot.
+func TestCrossServerSetClusterDeterministicEnforcement(t *testing.T) {
+	ctx := context.Background()
+	clock := time.Unix(1_800_000_000, 0)
+
+	// Server A has IP 198.51.100.1; Server B has IP 198.51.100.2.
+	srvA := New()
+	srvB := New()
+	srvA.now = func() time.Time { return clock }
+	srvB.now = func() time.Time { return clock }
+
+	// Both servers initially admit one device while MaxIPs = 1 (before cluster sync).
+	srvA.SetLimits(map[string]UserLimit{"usr1": {MaxIPs: 1}}, nil)
+	srvB.SetLimits(map[string]UserLimit{"usr1": {MaxIPs: 1}}, nil)
+
+	connA, err := srvA.Admit(ctx, inbound("u.usr1.n1", "198.51.100.1"))
+	if err != nil {
+		t.Fatalf("srvA admit: %v", err)
+	}
+	defer connA.Close()
+	connB, err := srvB.Admit(ctx, inbound("u.usr1.n1", "198.51.100.2"))
+	if err != nil {
+		t.Fatalf("srvB admit: %v", err)
+	}
+	defer connB.Close()
+
+	// Panel delivers remote IPs to both servers.
+	srvA.SetCluster(agentproto.ClusterLimits{TTLSec: 15, Users: map[string]agentproto.ClusterUser{
+		"usr1": {RemoteIPs: []string{"198.51.100.2"}},
+	}})
+	srvB.SetCluster(agentproto.ClusterLimits{TTLSec: 15, Users: map[string]agentproto.ClusterUser{
+		"usr1": {RemoteIPs: []string{"198.51.100.1"}},
+	}})
+
+	// Deterministic keep-set of size 1 is {"198.51.100.1"}:
+	// Server A keeps connA alive; Server B immediately cuts connB.
+	if err := connA.Downlink(100); err != nil {
+		t.Fatalf("srvA should keep lexicographically smaller IP alive, got %v", err)
+	}
+	if err := connB.Downlink(100); !errors.Is(err, ErrTooManyDevices) {
+		t.Fatalf("srvB should immediately cut surplus IP with ErrTooManyDevices, got %v", err)
+	}
+	if got := srvB.Online()["usr1"]; got != 0 {
+		t.Fatalf("srvB online devices = %d, want 0", got)
+	}
+	// Cut IP must be deleted from devState.devices (cannot reuse a grace slot).
+	if _, err := srvB.Admit(ctx, inbound("u.usr1.n1", "198.51.100.2")); !errors.Is(err, ErrTooManyDevices) {
+		t.Fatalf("cut IP re-admitted via grace slot on srvB: got %v, want ErrTooManyDevices", err)
+	}
+
+	// Lowering MaxIPs via SetLimits when cluster state is already installed also cuts surplus IP.
+	srvC := New()
+	srvC.now = func() time.Time { return clock }
+	srvC.SetLimits(map[string]UserLimit{"usr1": {MaxIPs: 2}}, nil)
+	connC, err := srvC.Admit(ctx, inbound("u.usr1.n1", "198.51.100.9"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connC.Close()
+	srvC.SetCluster(agentproto.ClusterLimits{TTLSec: 15, Users: map[string]agentproto.ClusterUser{
+		"usr1": {RemoteIPs: []string{"198.51.100.1"}},
+	}})
+	if err := connC.Downlink(50); err != nil {
+		t.Fatalf("with MaxIPs=2 both devices should stay alive, got %v", err)
+	}
+	srvC.SetLimits(map[string]UserLimit{"usr1": {MaxIPs: 1}}, nil)
+	if err := connC.Downlink(50); !errors.Is(err, ErrTooManyDevices) {
+		t.Fatalf("lowering MaxIPs=1 with remote IP should cut local surplus IP, got %v", err)
+	}
+
+	// Idle grace IP on Server D (larger IP) is also evicted on SetCluster so it
+	// cannot reconnect via grace while smaller IP is active remotely.
+	srvD := New()
+	srvD.now = func() time.Time { return clock }
+	srvD.SetLimits(map[string]UserLimit{"usr1": {MaxIPs: 1}}, nil)
+	connD, err := srvD.Admit(ctx, inbound("u.usr1.n1", "198.51.100.5"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	connD.Close() // now idle within DeviceGrace
+	clock = clock.Add(2 * time.Second)
+	srvD.SetCluster(agentproto.ClusterLimits{TTLSec: 15, Users: map[string]agentproto.ClusterUser{
+		"usr1": {RemoteIPs: []string{"198.51.100.1"}},
+	}})
+	if _, err := srvD.Admit(ctx, inbound("u.usr1.n1", "198.51.100.5")); !errors.Is(err, ErrTooManyDevices) {
+		t.Fatalf("idle grace IP bypassed cluster MaxIPs=1: got %v, want ErrTooManyDevices", err)
+	}
+}
+
+// Per-node speed/conn overrides ("uid/nodeA") share the user's unified base
+// device pool ("uid") for MaxIPs, cluster enforcement, Online/OnlineUsers, and Usage.
+func TestPerNodeOverrideUnifiedMaxIPsAndUsage(t *testing.T) {
+	l := New()
+	clock := time.Unix(1_800_000_000, 0)
+	l.now = func() time.Time { return clock }
+	ctx := context.Background()
+
+	// Global MaxIPs=1 on usr1; per-node speed override on nodeA (no MaxIPs set on nodeA).
+	l.SetLimits(map[string]UserLimit{
+		"usr1":       {MaxIPs: 1},
+		"usr1/nodeA": {UpBps: 1_000_000, MaxConns: 5},
+	}, nil)
+
+	// Device 1 connects on nodeA (per-node override).
+	cA1, err := l.Admit(ctx, inbound("u.usr1.nodeA", "198.51.100.1"))
+	if err != nil {
+		t.Fatalf("admit IP1 on nodeA: %v", err)
+	}
+	// Device 2 on nodeB MUST be rejected (unified MaxIPs=1 across nodeA and nodeB).
+	if _, err := l.Admit(ctx, inbound("u.usr1.nodeB", "198.51.100.2")); !errors.Is(err, ErrTooManyDevices) {
+		t.Fatalf("IP2 on nodeB bypassed MaxIPs=1 held on nodeA: got %v, want ErrTooManyDevices", err)
+	}
+	// Device 2 on nodeA MUST also be rejected.
+	if _, err := l.Admit(ctx, inbound("u.usr1.nodeA", "198.51.100.2")); !errors.Is(err, ErrTooManyDevices) {
+		t.Fatalf("IP2 on nodeA bypassed MaxIPs=1: got %v, want ErrTooManyDevices", err)
+	}
+	// Same Device 1 on nodeB succeeds and is NOT double-counted in Online()/OnlineUsers().
+	cB1, err := l.Admit(ctx, inbound("u.usr1.nodeB", "198.51.100.1"))
+	if err != nil {
+		t.Fatalf("same IP1 on nodeB should succeed: %v", err)
+	}
+	if got := l.Online()["usr1"]; got != 1 {
+		t.Fatalf("Online() double-counted unified device: got %d, want 1", got)
+	}
+	ou := l.OnlineUsers()["usr1"]
+	if ou.Conns != 2 || len(ou.IPs) != 1 || ou.IPs[0] != "198.51.100.1" || ou.Nodes["nodeA"] != 1 || ou.Nodes["nodeB"] != 1 {
+		t.Fatalf("OnlineUsers() wrong: %+v", ou)
+	}
+
+	// Close nodeB connection so ONLY nodeA (override) has an open connection.
+	cB1.Close()
+	if got := l.Online()["usr1"]; got != 1 {
+		t.Fatalf("Online() after closing nodeB conn = %d, want 1", got)
+	}
+	// Usage() MUST still report usr1's device held on nodeA.
+	u := l.Usage()
+	gotUse, ok := u.Users["usr1"]
+	if !ok || len(gotUse.IPs) != 1 || gotUse.IPs[0] != "198.51.100.1" || gotUse.Limit.MaxIPs != 1 {
+		t.Fatalf("Usage() missed device on per-node override: %+v", u.Users)
+	}
+
+	// Cross-server SetCluster cuts the open connection on uid/nodeA when a smaller
+	// remote IP holds the single MaxIPs slot.
+	l.SetCluster(agentproto.ClusterLimits{TTLSec: 15, Users: map[string]agentproto.ClusterUser{
+		"usr1": {RemoteIPs: []string{"10.0.0.1"}},
+	}})
+	if err := cA1.Downlink(100); !errors.Is(err, ErrTooManyDevices) {
+		t.Fatalf("SetCluster did not cut connection on uid/nodeA: got %v, want ErrTooManyDevices", err)
+	}
+	cA1.Close()
+
+	// SetLimits lowering MaxIPs enforces uid even when ONLY uid/nodeA has open conns.
+	l2 := New()
+	l2.now = func() time.Time { return clock }
+	l2.SetLimits(map[string]UserLimit{
+		"usr1/nodeA": {UpBps: 1_000_000},
+	}, nil)
+	nA1, err := l2.Admit(ctx, inbound("u.usr1.nodeA", "198.51.100.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nA1.Close()
+	clock = clock.Add(time.Second)
+	nA2, err := l2.Admit(ctx, inbound("u.usr1.nodeA", "198.51.100.2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nA2.Close()
+	// Lower base usr1 MaxIPs to 1 while only usr1/nodeA has open connections.
+	l2.SetLimits(map[string]UserLimit{
+		"usr1":       {MaxIPs: 1},
+		"usr1/nodeA": {UpBps: 1_000_000},
+	}, nil)
+	if err := nA1.Downlink(10); err != nil {
+		t.Fatalf("oldest device on nodeA should remain open, got %v", err)
+	}
+	if err := nA2.Downlink(10); !errors.Is(err, ErrTooManyDevices) {
+		t.Fatalf("newest device on nodeA should be cut when base MaxIPs drops to 1, got %v", err)
+	}
+
+	// User with ONLY a uid/nodeA MaxIPs limit still reports devices cleanly in Usage().
+	l3 := New()
+	l3.now = func() time.Time { return clock }
+	l3.SetLimits(map[string]UserLimit{
+		"usr1/nodeA": {MaxIPs: 1, UpBps: 1_000_000},
+	}, nil)
+	c3, err := l3.Admit(ctx, inbound("u.usr1.nodeA", "198.51.100.7"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c3.Close()
+	u3 := l3.Usage()
+	if got := u3.Users["usr1"]; len(got.IPs) != 1 || got.IPs[0] != "198.51.100.7" || got.Limit.MaxIPs != 1 {
+		t.Fatalf("Usage() for override-only MaxIPs user = %+v", u3.Users)
 	}
 }

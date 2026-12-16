@@ -504,3 +504,55 @@ func TestPeriodicDNSConsecutiveFailuresAndDoHOrdering(t *testing.T) {
 		t.Fatalf("expected 223.5.5.5 DoH first when 1.1.1.1/8.8.8.8 fail, got %v", servers)
 	}
 }
+
+// applyLimits triggers an immediate non-blocking shipUsage when connected and
+// user limits are present, and safely skips it when conn is nil or disconnected.
+func TestApplyLimitsTriggersImmediateShipUsage(t *testing.T) {
+	c := testConn(t, "http://127.0.0.1:18080")
+	c.connected.Store(true)
+	a := &Agent{
+		conn:  c,
+		lim:   limiter.New(),
+		guard: NewGuard(),
+		sent:  map[string]sentBatch{},
+	}
+	sh, err := a.lim.Admit(context.Background(), &session.Inbound{
+		User:   &protocol.MemoryUser{Email: "u.usr1.n1"},
+		Source: xnet.TCPDestination(xnet.ParseAddress("198.51.100.1"), 40000),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sh.Close()
+
+	a.applyLimits(agentproto.Access{
+		Limits: agentproto.AccessLimits{
+			Users: map[string]agentproto.UserLimit{"usr1": {MaxIPs: 1}},
+		},
+	})
+
+	select {
+	case env := <-c.out:
+		if env.Type != agentproto.TypeUsage {
+			t.Fatalf("env.Type = %q, want %q", env.Type, agentproto.TypeUsage)
+		}
+		var u agentproto.UserUsage
+		if err := env.Decode(&u); err != nil {
+			t.Fatal(err)
+		}
+		got := u.Users["usr1"]
+		if len(got.IPs) != 1 || got.IPs[0] != "198.51.100.1" || got.Limit.MaxIPs != 1 {
+			t.Fatalf("unexpected immediate usage payload: %+v", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("applyLimits did not trigger immediate shipUsage")
+	}
+
+	// Nil conn must not panic.
+	aNil := &Agent{lim: limiter.New(), guard: NewGuard()}
+	aNil.applyLimits(agentproto.Access{
+		Limits: agentproto.AccessLimits{
+			Users: map[string]agentproto.UserLimit{"usr1": {MaxIPs: 1}},
+		},
+	})
+}

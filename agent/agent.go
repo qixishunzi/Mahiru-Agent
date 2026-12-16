@@ -184,6 +184,9 @@ func (a *Agent) Run(ctx context.Context) error {
 func (a *Agent) applyLimits(acc agentproto.Access) {
 	a.lim.SetLimits(acc.Limits.Users, acc.Limits.Nodes)
 	a.lim.SetAuto(acc.Limits.Auto)
+	if a.conn != nil && a.conn.Connected() && len(acc.Limits.Users) > 0 {
+		go a.shipUsage(context.Background())
+	}
 	// traffic budgets are enforced live, byte by byte (the guard checks them
 	// only when traffic is collected)
 	if !acc.Policy.Enforce {
@@ -599,13 +602,13 @@ const UsageEvery = 3 * time.Second
 
 // shipUsage reports them (once more when the last one went offline).
 func (a *Agent) shipUsage(ctx context.Context) {
-	u := a.lim.Usage()
 	a.usageMu.Lock()
 	defer a.usageMu.Unlock()
+	u := a.lim.Usage()
 	if len(u.Users) == 0 && !a.usageLast {
 		return
 	}
-	if a.conn.Connected() {
+	if a.conn != nil && a.conn.Connected() {
 		a.conn.Send(agentproto.TypeUsage, u)
 	}
 	a.usageLast = len(u.Users) > 0

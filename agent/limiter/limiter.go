@@ -50,6 +50,11 @@ var (
 // so a client reconnecting from the same IP is not raced by another device.
 const DeviceGrace = 20 * time.Second
 
+// usageIPGrace keeps recently closed devices visible to cluster usage reports
+// when MaxIPs > 0, so short-lived requests finishing between Usage() ticks
+// cannot bypass cross-server device limits.
+const usageIPGrace = 15 * time.Second
+
 // Synthetic identities injected into rendered Xray configs when every real user
 // on an inbound is blocked; Admit always rejects them.
 const (
@@ -272,9 +277,19 @@ func (l *Limiter) SetLimits(users map[string]UserLimit, nodes map[string]NodeLim
 		nodes = map[string]NodeLimit{}
 	}
 	l.users, l.nodes = users, nodes
+	enforced := make(map[string]bool, len(l.ustate))
 	for id := range l.ustate {
 		l.setUserRate(id)
 		l.enforce(id)
+		enforced[id] = true
+	}
+	// Ensure base user device limits are enforced even if only uid+"/"+nid
+	// entries exist in l.ustate.
+	for id := range l.ustate {
+		if uid := userOf(id); !enforced[uid] {
+			l.enforce(uid)
+			enforced[uid] = true
+		}
 	}
 	for id, st := range l.nstate {
 		n := nodes[id]
@@ -524,6 +539,18 @@ func ParseIdentity(identity string) (user, node string, ok bool) {
 	return user, node, ok && user != "" && node != ""
 }
 
+// getOrCreateUserState returns the userState for key, initializing it and its
+// rate buckets if missing (under l.mu).
+func (l *Limiter) getOrCreateUserState(key string) *userState {
+	st := l.ustate[key]
+	if st == nil {
+		st = &userState{devices: map[string]*device{}, open: map[*conn]struct{}{}}
+		l.ustate[key] = st
+		l.setUserRate(key)
+	}
+	return st
+}
+
 // Admit implements the fork's dispatcher.Admitter.
 func (l *Limiter) Admit(ctx context.Context, in *session.Inbound) (dispatcher.Shaper, error) {
 	if in == nil || in.User == nil || in.User.Email == "" {
@@ -550,54 +577,57 @@ func (l *Limiter) Admit(ctx context.Context, in *session.Inbound) (dispatcher.Sh
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	// a per-node override ("<user>/<node>") has its own quota on that node
+	// a per-node override ("<user>/<node>") has its own speed/conn quota on
+	// that node, while devices (MaxIPs) are always unified on the user's base
+	// state ("<user>") across all nodes and servers.
 	key := uid
 	if _, ok := l.users[uid+"/"+nid]; ok {
 		key = uid + "/" + nid
 	}
 	lim := l.users[key]
-	st := l.ustate[key]
-	if st == nil {
-		st = &userState{devices: map[string]*device{}, open: map[*conn]struct{}{}}
-		l.ustate[key] = st
-		l.setUserRate(key)
+	st := l.getOrCreateUserState(key)
+	devState := st
+	if key != uid {
+		devState = l.getOrCreateUserState(uid)
 	}
 	now := l.now()
 	// Always prune expired device slots before checking known devices or enforcing MaxIPs.
-	for addr, d := range st.devices {
+	for addr, d := range devState.devices {
 		if d.conns <= 0 && now.Sub(d.lastSeen) > DeviceGrace {
-			delete(st.devices, addr)
+			delete(devState.devices, addr)
 		}
 	}
-	// the other servers count too (a per-node override is that node's own)
-	var ce *clusterEntry
-	if key == uid {
-		ce = l.clusterOf(uid, now)
-	}
+	// the other servers count too (a per-node override's MaxConns is that node's
+	// own, while MaxIPs is always enforced cluster-wide on the user's base state)
+	ce := l.clusterOf(uid, now)
 	remoteConns := 0
-	if ce != nil {
+	if key == uid && ce != nil {
 		remoteConns = ce.RemoteConns
 	}
 	if lim.MaxConns > 0 && st.conns+remoteConns >= lim.MaxConns {
 		return nil, ErrTooManyConns
 	}
-	if lim.MaxIPs > 0 && ip != "" {
-		active := len(st.devices)
+	maxIPs := lim.MaxIPs
+	if maxIPs <= 0 {
+		maxIPs = l.users[uid].MaxIPs
+	}
+	if maxIPs > 0 && ip != "" {
+		active := len(devState.devices)
 		if ce != nil {
 			for addr := range ce.remote {
-				if _, here := st.devices[addr]; !here {
+				if _, here := devState.devices[addr]; !here {
 					active++
 				}
 			}
 		}
-		_, here := st.devices[ip]
+		_, here := devState.devices[ip]
 		onRemote := ce != nil && ce.remote[ip]
 		if !here {
 			need := active + 1
 			if onRemote {
 				need = active
 			}
-			if need > lim.MaxIPs {
+			if need > maxIPs {
 				return nil, ErrTooManyDevices
 			}
 		}
@@ -618,10 +648,10 @@ func (l *Limiter) Admit(ctx context.Context, in *session.Inbound) (dispatcher.Sh
 	}
 	st.nodeConns[nid]++
 	if ip != "" {
-		d := st.devices[ip]
+		d := devState.devices[ip]
 		if d == nil {
 			d = &device{first: now}
-			st.devices[ip] = d
+			devState.devices[ip] = d
 		}
 		d.conns++
 		d.lastSeen = now
@@ -658,6 +688,7 @@ func (l *Limiter) Admit(ctx context.Context, in *session.Inbound) (dispatcher.Sh
 		identity:    identity,
 		nid:         nid,
 		user:        st,
+		devUser:     devState,
 		node:        ns,
 		ip:          ip,
 		ipc:         ipc,
@@ -710,6 +741,7 @@ type conn struct {
 	identity    string
 	nid         string
 	user        *userState
+	devUser     *userState
 	node        *nodeState
 	ip          string
 	ipc         *ipCounter // bytes per client IP
@@ -882,51 +914,39 @@ func (c *conn) release() {
 		c.node.conns--
 		c.node.lastSeen = now
 	}
-	if d := c.user.devices[c.ip]; d != nil {
-		d.conns--
-		d.lastSeen = now
+	devUser := c.devUser
+	if devUser == nil {
+		devUser = c.user
+	}
+	if devUser != nil {
+		if d := devUser.devices[c.ip]; d != nil {
+			d.conns--
+			d.lastSeen = now
+		}
 	}
 }
 
 // enforce applies a user's connection and device limits to the connections
 // already open (under mu): when a limit drops below what is in use, the
 // newest connections and the newest devices are cut. A cut connection stops
-// counting at once and ends on its next read or write. Only this server's
-// connections are looked at: the other servers enforce their own.
+// counting at once and ends on its next read or write. When fresh cluster
+// state lists remote devices, surplus local devices outside the deterministic
+// lexicographical keep-set are cut as well.
 func (l *Limiter) enforce(key string) {
+	uid := userOf(key)
+	lim := l.users[key]
+	maxIPs := lim.MaxIPs
+	if maxIPs <= 0 {
+		maxIPs = l.users[uid].MaxIPs
+	}
+	if maxIPs > 0 {
+		if devState := l.ustate[uid]; devState != nil {
+			l.enforceDevices(uid, devState, maxIPs)
+		}
+	}
 	st := l.ustate[key]
 	if st == nil || len(st.open) == 0 {
 		return
-	}
-	lim := l.users[key]
-	if lim.MaxIPs > 0 {
-		var ips []string
-		for ip, d := range st.devices {
-			if d.conns > 0 {
-				ips = append(ips, ip)
-			}
-		}
-		if len(ips) > lim.MaxIPs {
-			sort.Slice(ips, func(i, j int) bool {
-				a, b := st.devices[ips[i]], st.devices[ips[j]]
-				if !a.first.Equal(b.first) {
-					return a.first.Before(b.first)
-				}
-				return ips[i] < ips[j]
-			})
-			drop := map[string]bool{}
-			for _, ip := range ips[lim.MaxIPs:] {
-				drop[ip] = true
-			}
-			for c := range st.open {
-				if drop[c.ip] {
-					c.cutBy(ErrTooManyDevices)
-				}
-			}
-			for ip := range drop {
-				delete(st.devices, ip)
-			}
-		}
 	}
 	if lim.MaxConns > 0 && st.conns > lim.MaxConns {
 		cs := make([]*conn, 0, len(st.open))
@@ -936,6 +956,190 @@ func (l *Limiter) enforce(key string) {
 		sort.Slice(cs, func(i, j int) bool { return cs[i].seq < cs[j].seq })
 		for _, c := range cs[lim.MaxConns:] {
 			c.cutBy(ErrTooManyConns)
+		}
+	}
+}
+
+func (l *Limiter) enforceDevices(uid string, devState *userState, maxIPs int) {
+	now := l.now()
+	// Prune expired idle device slots first.
+	for ip, d := range devState.devices {
+		if d.conns <= 0 && now.Sub(d.lastSeen) > DeviceGrace {
+			delete(devState.devices, ip)
+		}
+	}
+	// 1. Single-server enforcement: keep oldest maxIPs active local devices
+	// (by first connection time, tie-break by IP) and cut surplus connections
+	// across all open states of uid (both base uid and any uid+"/"+nid).
+	var ips []string
+	for ip, d := range devState.devices {
+		if d.conns > 0 {
+			ips = append(ips, ip)
+		}
+	}
+	if len(ips) > maxIPs {
+		sort.Slice(ips, func(i, j int) bool {
+			a, b := devState.devices[ips[i]], devState.devices[ips[j]]
+			if !a.first.Equal(b.first) {
+				return a.first.Before(b.first)
+			}
+			return ips[i] < ips[j]
+		})
+		drop := make(map[string]bool, len(ips)-maxIPs)
+		for _, ip := range ips[maxIPs:] {
+			drop[ip] = true
+		}
+		l.cutUserIPs(uid, drop, ErrTooManyDevices)
+		for ip := range drop {
+			delete(devState.devices, ip)
+		}
+		ips = ips[:maxIPs]
+	}
+
+	// 2. Cross-server enforcement: if fresh cluster state has remote IPs and
+	// the union with remaining active local IPs exceeds maxIPs, sort all IPs
+	// lexicographically and keep the first maxIPs deterministically across all
+	// servers so they agree on the exact same keep-set.
+	ce := l.clusterOf(uid, now)
+	if ce != nil && len(ce.remote) > 0 {
+		union := make(map[string]struct{}, len(ips)+len(ce.remote))
+		for _, ip := range ips {
+			union[ip] = struct{}{}
+		}
+		for ip := range ce.remote {
+			union[ip] = struct{}{}
+		}
+		if len(union) > maxIPs {
+			allIPs := make([]string, 0, len(union))
+			for ip := range union {
+				allIPs = append(allIPs, ip)
+			}
+			sort.Strings(allIPs)
+			keep := make(map[string]bool, maxIPs)
+			for _, ip := range allIPs[:maxIPs] {
+				keep[ip] = true
+			}
+			drop := map[string]bool{}
+			for _, ip := range ips {
+				if !keep[ip] {
+					drop[ip] = true
+				}
+			}
+			if len(drop) > 0 {
+				l.cutUserIPs(uid, drop, ErrTooManyDevices)
+				for ip := range drop {
+					delete(devState.devices, ip)
+				}
+			}
+		}
+	}
+
+	// 3. Prune surplus idle grace slots (d.conns <= 0) so a closed device
+	// cannot reuse a grace slot to bypass a lowered local or cluster MaxIPs.
+	var idle []string
+	activeCount := 0
+	for ip, d := range devState.devices {
+		if d.conns > 0 {
+			activeCount++
+		} else {
+			idle = append(idle, ip)
+		}
+	}
+	if len(idle) == 0 {
+		return
+	}
+	if ce != nil && len(ce.remote) > 0 {
+		activeUnion := make(map[string]struct{}, activeCount+len(ce.remote))
+		for ip, d := range devState.devices {
+			if d.conns > 0 {
+				activeUnion[ip] = struct{}{}
+			}
+		}
+		for ip := range ce.remote {
+			activeUnion[ip] = struct{}{}
+		}
+		if activeCount > 0 && len(activeUnion) >= maxIPs {
+			for _, ip := range idle {
+				if _, ok := activeUnion[ip]; !ok {
+					delete(devState.devices, ip)
+				}
+			}
+		} else {
+			union := make(map[string]struct{}, len(activeUnion)+len(idle))
+			for ip := range activeUnion {
+				union[ip] = struct{}{}
+			}
+			for _, ip := range idle {
+				if d := devState.devices[ip]; d != nil && now.Sub(d.lastSeen) <= usageIPGrace {
+					union[ip] = struct{}{}
+				}
+			}
+			var keep map[string]bool
+			if len(union) > maxIPs {
+				allIPs := make([]string, 0, len(union))
+				for ip := range union {
+					allIPs = append(allIPs, ip)
+				}
+				sort.Strings(allIPs)
+				keep = make(map[string]bool, maxIPs)
+				for _, ip := range allIPs[:maxIPs] {
+					keep[ip] = true
+				}
+			}
+			for _, ip := range idle {
+				d := devState.devices[ip]
+				if d == nil {
+					continue
+				}
+				if now.Sub(d.lastSeen) > usageIPGrace {
+					if _, onRemote := ce.remote[ip]; !onRemote && len(union) >= maxIPs {
+						delete(devState.devices, ip)
+					}
+					continue
+				}
+				if keep != nil && !keep[ip] {
+					delete(devState.devices, ip)
+				}
+			}
+		}
+	}
+	// Ensure total local device slots (active + idle) never exceed maxIPs.
+	idle = idle[:0]
+	for ip, d := range devState.devices {
+		if d.conns <= 0 {
+			idle = append(idle, ip)
+		}
+	}
+	if activeCount+len(idle) > maxIPs {
+		keepIdle := maxIPs - activeCount
+		if keepIdle < 0 {
+			keepIdle = 0
+		}
+		sort.Slice(idle, func(i, j int) bool {
+			a, b := devState.devices[idle[i]], devState.devices[idle[j]]
+			if !a.first.Equal(b.first) {
+				return a.first.Before(b.first)
+			}
+			return idle[i] < idle[j]
+		})
+		for _, ip := range idle[keepIdle:] {
+			delete(devState.devices, ip)
+		}
+	}
+}
+
+func (l *Limiter) cutUserIPs(uid string, drop map[string]bool, err error) {
+	if len(drop) == 0 {
+		return
+	}
+	for k, s := range l.ustate {
+		if userOf(k) != uid {
+			continue
+		}
+		for c := range s.open {
+			if drop[c.ip] {
+				c.cutBy(err)
+			}
 		}
 	}
 }
@@ -964,6 +1168,9 @@ func (l *Limiter) Online() map[string]int {
 	defer l.mu.Unlock()
 	out := map[string]int{}
 	for key, st := range l.ustate {
+		if strings.IndexByte(key, '/') >= 0 {
+			continue
+		}
 		n := 0
 		for _, d := range st.devices {
 			if d.conns > 0 {
@@ -971,7 +1178,7 @@ func (l *Limiter) Online() map[string]int {
 			}
 		}
 		if n > 0 {
-			out[userOf(key)] += n
+			out[key] = n
 		}
 	}
 	return out
@@ -999,9 +1206,11 @@ func (l *Limiter) OnlineUsers() map[string]agentproto.OnlineUser {
 	for key, st := range l.ustate {
 		up, down := st.liveUp.Swap(0), st.liveDown.Swap(0)
 		var ips []string
-		for addr, d := range st.devices {
-			if d.conns > 0 {
-				ips = append(ips, addr)
+		if strings.IndexByte(key, '/') < 0 {
+			for addr, d := range st.devices {
+				if d.conns > 0 {
+					ips = append(ips, addr)
+				}
 			}
 		}
 		if st.conns == 0 && len(ips) == 0 && up == 0 && down == 0 {
@@ -1126,6 +1335,13 @@ func (l *Limiter) SetCluster(c agentproto.ClusterLimits) {
 	}
 	for uid := range l.cluster {
 		l.setUserRate(uid)
+		l.enforce(uid)
+		prefix := uid + "/"
+		for k := range l.ustate {
+			if strings.HasPrefix(k, prefix) {
+				l.enforce(k)
+			}
+		}
 	}
 }
 
@@ -1169,9 +1385,28 @@ func (l *Limiter) sweepIdleLocked(now time.Time) {
 	}
 }
 
+// userMaxIPs returns the user's device limit: the base user limit if set,
+// otherwise the strictest positive per-node override if any (under l.mu).
+func (l *Limiter) userMaxIPs(uid string) int {
+	if m := l.users[uid].MaxIPs; m > 0 {
+		return m
+	}
+	best := 0
+	prefix := uid + "/"
+	for k, ul := range l.users {
+		if strings.HasPrefix(k, prefix) && ul.MaxIPs > 0 {
+			if best == 0 || ul.MaxIPs < best {
+				best = ul.MaxIPs
+			}
+		}
+	}
+	return best
+}
+
 // Usage returns, for each user with a limit who is online here (or moved
-// traffic since the previous call), the devices with active connections,
-// connections and bytes since the previous call, and resets the byte counts.
+// traffic since the previous call), the devices with active connections (or
+// recently closed within usageIPGrace when MaxIPs > 0), connections and bytes
+// since the previous call, and resets the byte counts.
 func (l *Limiter) Usage() agentproto.UserUsage {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -1182,21 +1417,30 @@ func (l *Limiter) Usage() agentproto.UserUsage {
 	}
 	l.usageAt = now
 	for key, st := range l.ustate {
-		lim, ok := l.users[key]
-		if !ok || strings.IndexByte(key, '/') >= 0 || (lim.UpBps <= 0 && lim.DownBps <= 0 && lim.MaxConns <= 0 && lim.MaxIPs <= 0) {
+		if strings.IndexByte(key, '/') >= 0 {
+			st.upN.Store(0)
+			st.downN.Store(0)
+			continue
+		}
+		lim := l.users[key]
+		if lim.MaxIPs <= 0 {
+			lim.MaxIPs = l.userMaxIPs(key)
+		}
+		if lim.UpBps <= 0 && lim.DownBps <= 0 && lim.MaxConns <= 0 && lim.MaxIPs <= 0 {
 			st.upN.Store(0)
 			st.downN.Store(0)
 			continue
 		}
 		u := agentproto.UserUse{Limit: lim, Conns: st.conns, Up: st.upN.Swap(0), Down: st.downN.Swap(0)}
 		for addr, d := range st.devices {
-			if d.conns > 0 {
+			if d.conns > 0 || (lim.MaxIPs > 0 && now.Sub(d.lastSeen) <= usageIPGrace) {
 				u.IPs = append(u.IPs, addr)
 			}
 		}
 		if u.Conns == 0 && len(u.IPs) == 0 && u.Up == 0 && u.Down == 0 {
 			continue
 		}
+		sort.Strings(u.IPs)
 		out.Users[key] = u
 	}
 	return out
